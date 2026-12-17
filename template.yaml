@@ -1,0 +1,384 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Transform: AWS::Serverless-2016-10-31
+Description: >
+  Fog Mode / FogGuard AI - Proactive train connection-risk alerting under patchy
+  telemetry and winter fog (EventBridge, Lambda, DynamoDB Outbox Pipe, SNS, Bedrock).
+
+Parameters:
+  LiveFeedEnabled:
+    Type: String
+    Default: "false"
+    AllowedValues: ["true", "false"]
+  ModelEnabled:
+    Type: String
+    Default: "false"
+    AllowedValues: ["true", "false"]
+  BedrockEnabled:
+    Type: String
+    Default: "false"
+    AllowedValues: ["true", "false"]
+  FeedUrl:
+    Type: String
+    Default: "https://example.invalid/gtfs-rt/trip-updates"
+  FeedApiKeyParam:
+    Type: String
+    Default: "/fogmode/feed-api-key"
+  CorridorRouteIds:
+    Type: String
+    Default: "nr-ncr-ecr-fog-belt"
+
+Conditions:
+  IsLiveFeed: !Equals [!Ref LiveFeedEnabled, "true"]
+
+Globals:
+  Function:
+    Runtime: python3.13
+    Timeout: 30
+    MemorySize: 512
+    Environment:
+      Variables:
+        TABLE_NAME: !Ref FogModeTable
+        EVENT_BUS_NAME: !Ref FogModeBus
+        ALERT_TOPIC_ARN: !Ref FogModeAlertsTopic
+        MODEL_ENABLED: !Ref ModelEnabled
+        BEDROCK_ENABLED: !Ref BedrockEnabled
+        CORRIDOR_ROUTE_IDS: !Ref CorridorRouteIds
+
+Resources:
+  FogModeTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: fogmode
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: pk
+          AttributeType: S
+        - AttributeName: sk
+          AttributeType: S
+        - AttributeName: gsi1pk
+          AttributeType: S
+        - AttributeName: gsi1sk
+          AttributeType: S
+      KeySchema:
+        - AttributeName: pk
+          KeyType: HASH
+        - AttributeName: sk
+          KeyType: RANGE
+      GlobalSecondaryIndexes:
+        - IndexName: gsi1
+          KeySchema:
+            - AttributeName: gsi1pk
+              KeyType: HASH
+            - AttributeName: gsi1sk
+              KeyType: RANGE
+          Projection:
+            ProjectionType: ALL
+      StreamSpecification:
+        StreamViewType: NEW_IMAGE
+      TimeToLiveSpecification:
+        AttributeName: expires_at
+        Enabled: true
+
+  FogModeBus:
+    Type: AWS::Events::EventBus
+    Properties:
+      Name: fogmode-bus
+
+  FogModeAlertsTopic:
+    Type: AWS::SNS::Topic
+    Properties:
+      TopicName: fogmode-alerts
+
+  FogModeDlq:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: fogmode-dlq
+      MessageRetentionPeriod: 1209600
+
+  # Rule DLQs only work if EventBridge may send to the queue.
+  FogModeDlqPolicy:
+    Type: AWS::SQS::QueuePolicy
+    Properties:
+      Queues: [!Ref FogModeDlq]
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: events.amazonaws.com
+            Action: sqs:SendMessage
+            Resource: !GetAtt FogModeDlq.Arn
+            Condition:
+              ArnEquals:
+                aws:SourceArn:
+                  - !GetAtt EvaluateOnIngestRule.Arn
+                  - !GetAtt NotifyOnAlertRule.Arn
+
+  FogModeRawBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketName: !Sub "fogmode-raw-${AWS::AccountId}"
+      LifecycleConfiguration:
+        Rules:
+          - Id: expire-raw-snapshots
+            Status: Enabled
+            ExpirationInDays: 30
+
+  FogModeAuditLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: /aws/events/fogmode-audit
+      RetentionInDays: 14
+
+  # EventBridge needs a resource policy to write the audit rule into this log group.
+  FogModeAuditLogPolicy:
+    Type: AWS::Logs::ResourcePolicy
+    Properties:
+      PolicyName: fogmode-audit-events
+      PolicyDocument: !Sub '{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":{"Service":["events.amazonaws.com","delivery.logs.amazonaws.com"]},"Action":["logs:CreateLogStream","logs:PutLogEvents"],"Resource":"${FogModeAuditLogGroup.Arn}"}]}'
+
+  JourneyApiFn:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: fogmode-journey-api
+      CodeUri: .
+      Handler: functions.journey_api.app.lambda_handler
+      Timeout: 10
+      FunctionUrlConfig:
+        AuthType: AWS_IAM
+      Policies:
+        - DynamoDBCrudPolicy:
+            TableName: !Ref FogModeTable
+        - Statement:
+            - Effect: Allow
+              Action:
+                - sns:Subscribe
+                - sns:SetSubscriptionAttributes
+              Resource: !Ref FogModeAlertsTopic
+
+  IngestFn:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: fogmode-ingest
+      CodeUri: .
+      Handler: functions.ingest.app.lambda_handler
+      Timeout: 50
+      ReservedConcurrentExecutions: 1
+      Environment:
+        Variables:
+          FEED_URL: !Ref FeedUrl
+          FEED_API_KEY_PARAM: !Ref FeedApiKeyParam
+          RAW_BUCKET: !Ref FogModeRawBucket
+      Policies:
+        - DynamoDBCrudPolicy:
+            TableName: !Ref FogModeTable
+        - EventBridgePutEventsPolicy:
+            EventBusName: !Ref FogModeBus
+        - S3WritePolicy:
+            BucketName: !Ref FogModeRawBucket
+
+  EvaluateFn:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: fogmode-evaluate
+      CodeUri: .
+      Handler: functions.evaluate.app.lambda_handler
+      Timeout: 60
+      MemorySize: 1024
+      ReservedConcurrentExecutions: 1
+      EventInvokeConfig:
+        MaximumEventAgeInSeconds: 120  # an old check is worthless; the next minute replaces it
+        MaximumRetryAttempts: 2
+        DestinationConfig:
+          OnFailure:
+            Type: SQS
+            Destination: !GetAtt FogModeDlq.Arn
+      Policies:
+        - DynamoDBCrudPolicy:
+            TableName: !Ref FogModeTable
+
+  NotifyFn:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: fogmode-notify
+      CodeUri: .
+      Handler: functions.notify.app.lambda_handler
+      Timeout: 15
+      EventInvokeConfig:
+        MaximumEventAgeInSeconds: 900
+        MaximumRetryAttempts: 2
+        DestinationConfig:
+          OnFailure:
+            Type: SQS
+            Destination: !GetAtt FogModeDlq.Arn
+      Policies:
+        - DynamoDBCrudPolicy:
+            TableName: !Ref FogModeTable
+        - SNSPublishMessagePolicy:
+            TopicName: !GetAtt FogModeAlertsTopic.TopicName
+        - Statement:
+            - Effect: Allow
+              Action:
+                - bedrock:InvokeModel
+              Resource: "*"
+
+  IngestScheduleRole:
+    Type: AWS::IAM::Role
+    Condition: IsLiveFeed
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: scheduler.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: invoke-ingest
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action: lambda:InvokeFunction
+                Resource: !GetAtt IngestFn.Arn
+
+  IngestEveryMinuteSchedule:
+    Type: AWS::Scheduler::Schedule
+    Condition: IsLiveFeed
+    Properties:
+      Name: fogmode-ingest-every-minute
+      ScheduleExpression: rate(1 minute)
+      FlexibleTimeWindow:
+        Mode: "OFF"
+      Target:
+        Arn: !GetAtt IngestFn.Arn
+        RoleArn: !GetAtt IngestScheduleRole.Arn
+        Input: '{"mode":"LIVE"}'
+        RetryPolicy:
+          MaximumRetryAttempts: 0
+
+  EvaluateOnIngestRule:
+    Type: AWS::Events::Rule
+    Properties:
+      Name: fogmode-evaluate-on-ingest
+      EventBusName: !Ref FogModeBus
+      EventPattern:
+        source: ["fogmode.ingest"]
+        detail-type: ["TelemetryIngested"]
+      Targets:
+        - Id: EvaluateFnTarget
+          Arn: !GetAtt EvaluateFn.Arn
+          DeadLetterConfig:
+            Arn: !GetAtt FogModeDlq.Arn
+          RetryPolicy:
+            MaximumEventAgeInSeconds: 120
+            MaximumRetryAttempts: 2
+
+  EvaluateInvokePermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !Ref EvaluateFn
+      Action: lambda:InvokeFunction
+      Principal: events.amazonaws.com
+      SourceArn: !GetAtt EvaluateOnIngestRule.Arn
+
+  NotifyOnAlertRule:
+    Type: AWS::Events::Rule
+    Properties:
+      Name: fogmode-notify-on-alert
+      EventBusName: !Ref FogModeBus
+      EventPattern:
+        source: ["fogmode.outbox"]
+        detail-type: ["ConnectionAlertDecided"]
+      Targets:
+        - Id: NotifyFnTarget
+          Arn: !GetAtt NotifyFn.Arn
+          DeadLetterConfig:
+            Arn: !GetAtt FogModeDlq.Arn
+          RetryPolicy:
+            MaximumEventAgeInSeconds: 900
+            MaximumRetryAttempts: 8
+
+  NotifyInvokePermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !Ref NotifyFn
+      Action: lambda:InvokeFunction
+      Principal: events.amazonaws.com
+      SourceArn: !GetAtt NotifyOnAlertRule.Arn
+
+  AuditLogRule:
+    Type: AWS::Events::Rule
+    Properties:
+      Name: fogmode-audit-log
+      EventBusName: !Ref FogModeBus
+      EventPattern:
+        source:
+          - prefix: "fogmode."
+      Targets:
+        - Id: AuditLogTarget
+          Arn: !Sub "arn:aws:logs:${AWS::Region}:${AWS::AccountId}:log-group:${FogModeAuditLogGroup}"
+
+  OutboxPipeRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: pipes.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: outbox-pipe-policy
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action:
+                  - dynamodb:DescribeStream
+                  - dynamodb:GetRecords
+                  - dynamodb:GetShardIterator
+                  - dynamodb:ListStreams
+                Resource: !GetAtt FogModeTable.StreamArn
+              - Effect: Allow
+                Action: events:PutEvents
+                Resource: !GetAtt FogModeBus.Arn
+              - Effect: Allow
+                Action: sqs:SendMessage
+                Resource: !GetAtt FogModeDlq.Arn
+
+  OutboxPipe:
+    Type: AWS::Pipes::Pipe
+    Properties:
+      Name: fogmode-outbox-pipe
+      RoleArn: !GetAtt OutboxPipeRole.Arn
+      Source: !GetAtt FogModeTable.StreamArn
+      SourceParameters:
+        DynamoDBStreamParameters:
+          StartingPosition: LATEST
+          BatchSize: 1
+          MaximumRetryAttempts: 10
+          DeadLetterConfig:
+            Arn: !GetAtt FogModeDlq.Arn
+        FilterCriteria:
+          Filters:
+            - Pattern: '{"eventName":["INSERT"],"dynamodb":{"Keys":{"sk":{"S":[{"prefix":"NOTIFY#"}]}}}}'
+      Target: !GetAtt FogModeBus.Arn
+      TargetParameters:
+        EventBridgeEventBusParameters:
+          Source: fogmode.outbox
+          DetailType: ConnectionAlertDecided
+        InputTemplate: >
+          {"journey_id":"<$.dynamodb.NewImage.journey_id.S>","user_id":"<$.dynamodb.NewImage.user_id.S>","notify_seq":<$.dynamodb.NewImage.notify_seq.N>,"idempotency_key":"<$.dynamodb.NewImage.idempotency_key.S>","kind":"<$.dynamodb.NewImage.kind.S>"}
+
+Outputs:
+  JourneyApiUrl:
+    Description: IAM-authenticated Function URL for JourneyApiFn
+    Value: !GetAtt JourneyApiFnUrl.FunctionUrl
+  TableName:
+    Value: !Ref FogModeTable
+  EventBusName:
+    Value: !Ref FogModeBus
+  AlertTopicArn:
+    Value: !Ref FogModeAlertsTopic

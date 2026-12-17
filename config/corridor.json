@@ -1,0 +1,188 @@
+{
+  "corridor_id": "nr-ncr-ecr-fog-belt",
+  "corridor_name": "North India Fog Corridor (Delhi - Kanpur - Lucknow - Prayagraj - Patna / Agra - Jhansi)",
+  "timezone": "Asia/Kolkata",
+  "feed_id": "indian-railways-ntes",
+  "date_range": {
+    "start_date": "2025-11-01",
+    "end_date": "2026-02-10"
+  },
+  "stations": [
+    {
+      "station_id": "NDLS",
+      "name": "New Delhi",
+      "zone": "NR",
+      "lat": 28.6429,
+      "lon": 77.2191,
+      "platforms": 16,
+      "is_interchange": true,
+      "transfer_p90_default_sec": 420,
+      "transfer_p90_by_platform_pair": {"1|16": 600, "2|12": 540, "3|4": 210, "4|5": 210}
+    },
+    {
+      "station_id": "DLI",
+      "name": "Delhi Jn (Old Delhi)",
+      "zone": "NR",
+      "lat": 28.6619,
+      "lon": 77.2279,
+      "platforms": 16,
+      "is_interchange": true,
+      "transfer_p90_default_sec": 420,
+      "transfer_p90_by_platform_pair": {"1|12": 540, "3|4": 210}
+    },
+    {
+      "station_id": "ANVT",
+      "name": "Anand Vihar Terminal",
+      "zone": "NR",
+      "lat": 28.6469,
+      "lon": 77.3160,
+      "platforms": 7,
+      "is_interchange": false,
+      "transfer_p90_default_sec": 300,
+      "transfer_p90_by_platform_pair": {}
+    },
+    {
+      "station_id": "GZB",
+      "name": "Ghaziabad Jn",
+      "zone": "NR",
+      "lat": 28.6531,
+      "lon": 77.4292,
+      "platforms": 6,
+      "is_interchange": true,
+      "transfer_p90_default_sec": 300,
+      "transfer_p90_by_platform_pair": {}
+    },
+    {
+      "station_id": "ALJN",
+      "name": "Aligarh Jn",
+      "zone": "NCR",
+      "lat": 27.8920,
+      "lon": 78.0757,
+      "platforms": 7,
+      "is_interchange": false,
+      "transfer_p90_default_sec": 270,
+      "transfer_p90_by_platform_pair": {}
+    },
+    {
+      "station_id": "TDL",
+      "name": "Tundla Jn",
+      "zone": "NCR",
+      "lat": 27.2131,
+      "lon": 78.2347,
+      "platforms": 7,
+      "is_interchange": true,
+      "transfer_p90_default_sec": 270,
+      "transfer_p90_by_platform_pair": {"2|3": 180, "1|5": 330}
+    },
+    {
+      "station_id": "ETW",
+      "name": "Etawah Jn",
+      "zone": "NCR",
+      "lat": 26.7854,
+      "lon": 79.0215,
+      "platforms": 5,
+      "is_interchange": false,
+      "transfer_p90_default_sec": 240,
+      "transfer_p90_by_platform_pair": {}
+    },
+    {
+      "station_id": "CNB",
+      "name": "Kanpur Central",
+      "zone": "NCR",
+      "lat": 26.4539,
+      "lon": 80.3512,
+      "platforms": 10,
+      "is_interchange": true,
+      "transfer_p90_default_sec": 360,
+      "transfer_p90_by_platform_pair": {"1|2": 180, "2|3": 180, "4|5": 210, "1|9": 480, "2|8": 450}
+    },
+    {
+      "station_id": "LKO",
+      "name": "Lucknow Charbagh NR",
+      "zone": "NR",
+      "lat": 26.8317,
+      "lon": 80.9218,
+      "platforms": 9,
+      "is_interchange": true,
+      "transfer_p90_default_sec": 360,
+      "transfer_p90_by_platform_pair": {"1|2": 180, "1|7": 450}
+    },
+    {
+      "station_id": "PRYJ",
+      "name": "Prayagraj Jn",
+      "zone": "NCR",
+      "lat": 25.4446,
+      "lon": 81.8295,
+      "platforms": 10,
+      "is_interchange": true,
+      "transfer_p90_default_sec": 360,
+      "transfer_p90_by_platform_pair": {"1|2": 180, "1|8": 450}
+    },
+    {
+      "station_id": "DDU",
+      "name": "Pt. Deen Dayal Upadhyaya Jn",
+      "zone": "ECR",
+      "lat": 25.2800,
+      "lon": 83.1200,
+      "platforms": 8,
+      "is_interchange": true,
+      "transfer_p90_default_sec": 330,
+      "transfer_p90_by_platform_pair": {"1|2": 180, "2|6": 390}
+    },
+    {
+      "station_id": "PNBE",
+      "name": "Patna Jn",
+      "zone": "ECR",
+      "lat": 25.6033,
+      "lon": 85.1376,
+      "platforms": 10,
+      "is_interchange": true,
+      "transfer_p90_default_sec": 360,
+      "transfer_p90_by_platform_pair": {"1|10": 480}
+    },
+    {
+      "station_id": "AGC",
+      "name": "Agra Cantt",
+      "zone": "NCR",
+      "lat": 27.1583,
+      "lon": 77.9894,
+      "platforms": 6,
+      "is_interchange": true,
+      "transfer_p90_default_sec": 300,
+      "transfer_p90_by_platform_pair": {}
+    },
+    {
+      "station_id": "MTJ",
+      "name": "Mathura Jn",
+      "zone": "NCR",
+      "lat": 27.4792,
+      "lon": 77.6742,
+      "platforms": 10,
+      "is_interchange": false,
+      "transfer_p90_default_sec": 330,
+      "transfer_p90_by_platform_pair": {}
+    },
+    {
+      "station_id": "VGLJ",
+      "name": "Virangana Lakshmibai Jhansi Jn",
+      "zone": "NCR",
+      "lat": 25.4437,
+      "lon": 78.5504,
+      "platforms": 8,
+      "is_interchange": true,
+      "transfer_p90_default_sec": 300,
+      "transfer_p90_by_platform_pair": {}
+    },
+    {
+      "station_id": "MB",
+      "name": "Moradabad Jn",
+      "zone": "NR",
+      "lat": 28.8323,
+      "lon": 78.7734,
+      "platforms": 5,
+      "is_interchange": true,
+      "transfer_p90_default_sec": 270,
+      "transfer_p90_by_platform_pair": {}
+    }
+  ]
+}

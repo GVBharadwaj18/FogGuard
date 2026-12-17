@@ -1,0 +1,131 @@
+{
+  "policy": {
+    "theta_clear": 0.2,
+    "theta_alert_far": 0.6,
+    "theta_alert_near": 0.4,
+    "tau_far_sec": 900,
+    "tau_near_sec": 300,
+    "long_wait_sec": 1800,
+    "theta_consequence_discount": 0.15,
+    "theta_alert_floor": 0.3,
+    "theta_missed": 0.95,
+    "debounce_evals": 2,
+    "cooldown_sec": 180,
+    "backup_min_p_make": 0.8,
+    "backup_risky_min_p_make": 0.5,
+    "max_replans": 2,
+    "expire_after_sec": 10800,
+    "monitor_lead_sec": 900,
+    "missed_confirm_evals": 2
+  },
+  "risk": {
+    "mc_samples": 2000,
+    "quantile_levels": [
+      0.05,
+      0.25,
+      0.5,
+      0.75,
+      0.95
+    ],
+    "door_close_margin_sec": 30,
+    "report_lag_allow_sec": 60,
+    "silence_ratio_trust_max": 3.0,
+    "overdue_tail_mean_sec": 120,
+    "end_grace_sec": 300,
+    "candidate_window_before_sec": 14400,
+    "candidate_window_after_sec": 21600,
+    "candidate_limit": 12
+  },
+  "delay_baseline": {
+    "sigma0_sec": 45,
+    "k_run": 8.0,
+    "k_age": 24.0,
+    "early_ratio": 0.5,
+    "min_delay_sec": -1800,
+    "prior_quantiles_sec": [
+      0,
+      240,
+      1320,
+      4200,
+      15540
+    ],
+    "change_quantiles_by_run_sec": [
+      [
+        0.0,
+        [
+          0,
+          0,
+          0,
+          0,
+          0
+        ]
+      ],
+      [
+        1500,
+        [
+          -480,
+          0,
+          420,
+          1140,
+          3900
+        ]
+      ],
+      [
+        2700,
+        [
+          -480,
+          60,
+          480,
+          1140,
+          2940
+        ]
+      ],
+      [
+        6000,
+        [
+          -1020,
+          -120,
+          540,
+          1920,
+          6000
+        ]
+      ],
+      [
+        9480,
+        [
+          -1800,
+          -480,
+          300,
+          1980,
+          6540
+        ]
+      ],
+      [
+        19380,
+        [
+          -2760,
+          -600,
+          360,
+          2280,
+          9201
+        ]
+      ]
+    ]
+  },
+  "transfer": {
+    "log_sigma_known": 0.25,
+    "log_sigma_unknown": 0.4,
+    "profile_multiplier": {
+      "FAST": 0.8,
+      "STANDARD": 1.0,
+      "STEP_FREE": 1.5
+    }
+  },
+  "ingest": {
+    "feed_stale_after_sec": 180,
+    "feed_down_after_failures": 3,
+    "gap_ewma_alpha": 0.3,
+    "gap_ewma_init_sec": 120
+  },
+  "retention_sec": 259200
+}
