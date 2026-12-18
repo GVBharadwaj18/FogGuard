@@ -1,5 +1,4 @@
-"""Pure Python core for Fog Mode / FogGuard AI connection-risk decisions."""
+"""FogGuard core: pure logic shared by the pipeline, the backtest and the Lambdas.
 
-from fogmode.params import load_params
-
-__all__ = ["load_params"]
+Only store.py talks to AWS. Decision time is always an input (`as_of`), never the system clock.
+"""

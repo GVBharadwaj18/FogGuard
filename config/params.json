@@ -1,0 +1,80 @@
+{
+  "scope": {
+    "hub": "CNB",
+    "window_km": 500,
+    "min_train_dates": 200,
+    "train_no_first_digits": [
+      "1",
+      "2"
+    ],
+    "min_run_coverage": 0.5
+  },
+  "clean": {
+    "delay_min": -120,
+    "delay_max": 1440
+  },
+  "split": {
+    "train": [
+      "2025-02-08",
+      "2025-12-31"
+    ],
+    "val": [
+      "2026-01-01",
+      "2026-01-18"
+    ],
+    "test": [
+      "2026-01-19",
+      "2026-02-07"
+    ]
+  },
+  "features": {
+    "recent_from_days": 10,
+    "recent_to_days": 4,
+    "holiday_window_days": 2,
+    "extra_targets_per_obs": 2
+  },
+  "fog_proxy": {
+    "rh_min": 95,
+    "wind_max_kmh": 10,
+    "spread_max_c": 1,
+    "temp_max_c": 20,
+    "precip_max_mm": 0
+  },
+  "model": {
+    "quantiles": [
+      0.1,
+      0.5,
+      0.9
+    ],
+    "num_leaves": 63,
+    "learning_rate": 0.05,
+    "min_data_in_leaf": 200,
+    "feature_fraction": 0.9,
+    "max_trees": 2000,
+    "early_stop": 100,
+    "lgbm_min_gain_vs_baseline": 0.1,
+    "weather_min_gain_on_fog": 0.05
+  },
+  "risk": {
+    "min_transfer_min": 15,
+    "min_dwell_min": 2,
+    "mc_samples": 2000
+  },
+  "policy": {
+    "theta_alert": 0.5,
+    "theta_alert_grid": [
+      0.4,
+      0.5,
+      0.6
+    ],
+    "theta_clear": 0.2,
+    "debounce_ticks": 2,
+    "cooldown_min": 30,
+    "plan_b_min_p_make": 0.8,
+    "plan_b_window_h": 6,
+    "expire_after_h": 6
+  },
+  "replay": {
+    "advance_min": 5
+  }
+}

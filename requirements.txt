@@ -1,4 +1,9 @@
-boto3>=1.35.0
-requests>=2.31.0
-gtfs-realtime-bindings>=1.0.0
-protobuf>=4.25.0
+# Local development, training and evaluation (Python 3.13).
+# Lambda functions need nothing beyond the standard library and boto3 (built into the runtime).
+pandas
+pyarrow
+scikit-learn
+lightgbm
+requests
+matplotlib
+pytest
