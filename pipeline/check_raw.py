@@ -1,24 +1,19 @@
-"""Phase 1. Re-run the download-day checks (design.md §2, D1) on data/raw/ and write reports/data_card.md.
-
-Also converts combined_delay.csv (1 GB) to data/interim/delay.parquet once, streaming, so later steps
-never hold the CSV in memory.
+"""Phase 1. Re-run the download-day checks (design.md §2, D1 and D3) on data/raw/ and write reports/data_card.md.
 
 Run: python pipeline/check_raw.py
+Exits with code 1 if any check fails, so it can gate the later phases.
 """
+import collections
 import json
+import pathlib
 import sys
-from pathlib import Path
 
 import pandas as pd
-import pyarrow as pa
-import pyarrow.compute as pc
-import pyarrow.csv as pacsv
-import pyarrow.parquet as pq
 
-ROOT = Path(__file__).resolve().parents[1]
+ROOT = pathlib.Path(__file__).resolve().parents[1]
 RAW = ROOT / "data" / "raw"
-INTERIM = ROOT / "data" / "interim"
-REPORTS = ROOT / "reports"
+CONFIG = ROOT / "config"
+REPORT = ROOT / "reports" / "data_card.md"
 
 EXPECTED_COLUMNS = {
     "combined_delay.csv": ["date", "station_no", "station_name", "delay", "train_no"],
@@ -27,131 +22,133 @@ EXPECTED_COLUMNS = {
     "train_details.csv": ["train_no", "train_name", "type_code"],
     "station_full_names.csv": ["station_name", "station_full_name", "station_zone", "station_address"],
 }
-TEXT = pa.string()
+TEXT = {"train_no": str, "station_name": str, "date": str}
 
 
-def delay_parquet() -> Path:
-    """Stream combined_delay.csv into a parquet file (built once; delete it to rebuild)."""
-    out = INTERIM / "delay.parquet"
-    if out.exists():
-        return out
-    INTERIM.mkdir(parents=True, exist_ok=True)
-    types = {"date": pa.date32(), "station_no": pa.int16(), "station_name": TEXT, "delay": pa.float32(), "train_no": TEXT}
-    reader = pacsv.open_csv(RAW / "combined_delay.csv", convert_options=pacsv.ConvertOptions(column_types=types),
-                            read_options=pacsv.ReadOptions(block_size=64 << 20))
-    tmp = out.with_suffix(".tmp")
-    with pq.ParquetWriter(tmp, reader.schema, compression="zstd") as w:
-        for batch in reader:
-            w.write_batch(batch)
-    tmp.replace(out)  # only a complete file gets the real name
-    return out
+def main():
+    params = json.loads((CONFIG / "params.json").read_text())
+    scope, clean = params["scope"], params["clean"]
+    train_end = params["split"]["train"][1]
+    checks = []  # (name, passed, detail)
+    facts = []   # (name, value)
 
+    def check(name, passed, detail=""):
+        checks.append((name, bool(passed), detail))
 
-def read_small(name: str) -> pd.DataFrame:
-    return pd.read_csv(RAW / name, dtype=str, keep_default_na=False, na_values=[""])
-
-
-def main() -> int:
-    missing = [n for n in EXPECTED_COLUMNS if not (RAW / n).exists()]
+    # --- files and columns
+    missing = [f for f in [*EXPECTED_COLUMNS, "stations.json"] if not (RAW / f).exists()]
+    check("All 5 raw files present in data/raw/", not missing, f"missing: {missing}" if missing else "")
     if missing:
-        print(f"Missing in data/raw/: {missing}. See README 'Data'.")
-        return 1
-    res, fails = {}, []
+        return finish(checks, facts)
+    for f, cols in EXPECTED_COLUMNS.items():
+        got = list(pd.read_csv(RAW / f, nrows=0).columns)
+        check(f"Columns of {f}", got == cols, "" if got == cols else f"got {got}")
 
-    def check(name, ok, value):
-        res[name] = value
-        if not ok:
-            fails.append(name)
+    # --- small files
+    td = pd.read_csv(RAW / "train_details.csv", dtype=TEXT)
+    sc = pd.read_csv(RAW / "combined_schedule.csv", dtype=TEXT)
+    sf = pd.read_csv(RAW / "station_full_names.csv", dtype=TEXT)
+    unpadded = int((td.train_no.str.len() < 5).sum())
+    td["train_no"] = td.train_no.str.zfill(5)  # train_details drops leading zeros; the other files don't
+    dup_trains = set(td.train_no[td.train_no.duplicated(keep=False)])
+    facts += [("train_details rows", len(td)), ("train_details train_no shorter than 5 digits (padded)", unpadded),
+              ("Duplicate train_no in train_details (excluded)", len(dup_trains)),
+              ("type_code counts", dict(td.type_code.value_counts())),
+              ("Schedule rows / trains", f"{len(sc):,} / {sc.train_no.nunique():,}"),
+              ("station_full_names rows", len(sf))]
+    check("Every schedule train is in train_details (after padding)", set(sc.train_no) <= set(td.train_no))
+    check("Schedule has no duplicate (train_no, station_no)", not sc.duplicated(["train_no", "station_no"]).any())
+    times = pd.concat([sc.arrival_time, sc.departure_time]).dropna()
+    check("Schedule times are all HH:MM with hour <= 23",
+          times.str.fullmatch(r"([01]\d|2[0-3]):[0-5]\d").all())
+    hub_trains = set(sc.train_no[sc.station_name == scope["hub"]])
+    check(f"Hub {scope['hub']} exists in the schedule", hub_trains, f"{len(hub_trains)} trains stop there")
 
-    for name, cols in EXPECTED_COLUMNS.items():
-        got = list(pd.read_csv(RAW / name, nrows=0).columns)
-        check(f"columns {name}", got == cols, got)
+    # --- delay file, in chunks (38 M rows)
+    multiday = set(sc.train_no[sc.arrival_day.fillna("1") != "1"])
+    sched_name = sc.set_index(["train_no", "station_no"]).station_name
+    n = empty = out_of_range = early = dup = joined = mismatched = 0
+    dmin, dmax = "9999", "0000"
+    lens = collections.Counter()
+    groups, groups_with_origin = collections.Counter(), collections.Counter()
+    train_dates = collections.defaultdict(set)
+    for ch in pd.read_csv(RAW / "combined_delay.csv", dtype={**TEXT, "station_no": str}, chunksize=4_000_000):
+        n += len(ch)
+        empty += int(ch.delay.isna().sum())
+        v = ch.delay.dropna()
+        out_of_range += int(((v < clean["delay_min"]) | (v > clean["delay_max"])).sum())
+        early += int((v < 0).sum())
+        dmin, dmax = min(dmin, ch.date.min()), max(dmax, ch.date.max())
+        lens.update(ch.train_no.str.len())
+        dup += int(ch.duplicated(["date", "train_no", "station_no"]).sum())
+        names = sched_name.reindex(pd.MultiIndex.from_arrays([ch.train_no, ch.station_no])).to_numpy()
+        found = pd.notna(names)
+        joined += int(found.sum())
+        mismatched += int((found & (names != ch.station_name.to_numpy())).sum())
+        md = ch[ch.train_no.isin(multiday)]
+        has_origin = md.groupby(["train_no", "date"]).station_no.agg(lambda s: (s == "1").any())
+        for (t, _), ok in has_origin.items():
+            groups[t] += 1
+            groups_with_origin[t] += bool(ok)
+        hv = ch[ch.train_no.isin(hub_trains) & ch.delay.notna() & (ch.date <= train_end)]
+        for t, d in zip(hv.train_no, hv.date):
+            train_dates[t].add(d)
+    # A train that doesn't run daily but always has station 1 in each (train, date) group dates runs by their start.
+    nondaily = [t for t in groups if groups[t] < 120]
+    g_all = sum(groups[t] for t in nondaily)
+    g_origin = sum(groups_with_origin[t] for t in nondaily)
+    facts += [("Delay rows", f"{n:,}"), ("Empty delay", f"{empty:,} ({empty / n:.2%})"),
+              (f"Delay outside [{clean['delay_min']}, {clean['delay_max']}] (set to empty in Phase 2)", f"{out_of_range:,}"),
+              ("Early arrivals (negative delay, kept)", f"{early:,}"),
+              ("Delay rows whose station_name differs from the schedule at the same station_no",
+               f"{mismatched:,} of {joined:,} ({mismatched / max(joined, 1):.2%})"),
+              ("Non-daily multi-day trains used for the date check", f"{len(nondaily):,} trains, {g_all:,} runs")]
+    check("Delay file train_no is always 5 digits", set(lens) == {5}, str(dict(lens)))
+    check("Delay dates cover 2025-02-08 .. 2026-02-07", (dmin, dmax) == ("2025-02-08", "2026-02-07"), f"{dmin} .. {dmax}")
+    check("No duplicate (date, train_no, station_no)", dup == 0, f"{dup:,} duplicates")
+    check("`date` is the journey start date", g_all and g_origin / g_all >= 0.99,
+          f"{g_origin / max(g_all, 1):.2%} of non-daily multi-day runs include station 1")
 
-    sched = read_small("combined_schedule.csv")
-    details = read_small("train_details.csv")
-    names = read_small("station_full_names.csv")
-    path = delay_parquet()
-    t = pq.read_table(path, columns=["date", "station_no", "delay", "train_no"])
+    # --- scope preview and coordinates (design.md §3, D3)
+    first_ok = {t for t in hub_trains if t[0] in scope["train_no_first_digits"] and t not in dup_trains}
+    in_scope = sorted(t for t in first_ok if len(train_dates[t]) >= scope["min_train_dates"])
+    s = sc[sc.train_no.isin(in_scope)].assign(dist=lambda x: x.distance_from_origin.astype(float))
+    hub_dist = s[s.station_name == scope["hub"]].set_index("train_no").dist
+    s = s[(s.dist - s.train_no.map(hub_dist)).abs() <= scope["window_km"]]
+    stations = set(s.station_name)
+    features = json.loads((RAW / "stations.json").read_text(encoding="utf-8"))["features"]
+    with_coords = {f["properties"]["code"] for f in features if f["geometry"]}
+    renames = pd.read_csv(CONFIG / "station_renames.csv", dtype=str)
+    old_of = dict(zip(renames.new_code, renames.old_code))
+    no_coords = sorted(c for c in stations if old_of.get(c, c) not in with_coords)
+    facts += [("Scope trains (preview; Phase 2 recomputes)", len(in_scope)),
+              ("Scope stations / train-stops in the window", f"{len(stations)} / {len(s):,}"),
+              ("stations.json stations / with coordinates", f"{len(features):,} / {len(with_coords):,}")]
+    check("Every station_renames old_code has coordinates", renames.old_code.isin(with_coords).all())
+    check("Every in-scope station has coordinates (after renames)", not no_coords, f"missing: {no_coords}" if no_coords else "")
 
-    n = t.num_rows
-    dmin, dmax = (s.as_py() for s in pc.min_max(t["date"]).values())
-    delay = t["delay"]
-    n_null = delay.null_count
-    out_range = pc.sum(pc.or_(pc.less(delay, -120), pc.greater(delay, 1440))).as_py()
-    early = pc.sum(pc.less(delay, 0)).as_py()
-    tn_len = pc.unique(pc.utf8_length(t["train_no"])).to_pylist()
-    res.update({
-        "delay rows": n, "date range": f"{dmin} .. {dmax}",
-        "empty delay": f"{n_null} ({n_null / n:.2%})",
-        "delay outside [-120, 1440]": f"{out_range} ({out_range / n:.2%}); max {pc.max(delay).as_py():.0f}",
-        "early arrivals (delay < 0)": early,
-        "station_no range": f"{pc.min(t['station_no']).as_py()} .. {pc.max(t['station_no']).as_py()}",
-    })
-    check("train_no lengths in combined_delay", tn_len == [5], tn_len)
+    # --- holidays (design.md D4)
+    hol = pd.read_csv(CONFIG / "holidays.csv", parse_dates=["date"])
+    per_year = hol.date.dt.year.value_counts().to_dict()
+    check("holidays.csv has 17 gazetted holidays for 2025 and for 2026", per_year == {2025: 17, 2026: 17}, str(per_year))
 
-    days = pd.date_range(dmin, dmax).date
-    present = set(pc.unique(t["date"]).to_pylist())
-    check("days with no data", len(set(days) - present) == 0, len(set(days) - present))
-
-    keys = pa.table({"d": t["date"], "s": t["station_no"], "t": t["train_no"]})
-    n_dup = n - keys.group_by(["d", "s", "t"]).aggregate([]).num_rows
-    check("duplicate (date, train, station_no)", True, n_dup)  # prepare.py keeps the first; reported only
-
-    # `date` is the journey start date: every (train, date) group of a multi-day train includes station_no 1
-    multi = set(sched.loc[sched["arrival_day"].fillna("1").astype(int) > 1, "train_no"])
-    g = keys.group_by(["t", "d"]).aggregate([("s", "min")]).to_pandas()
-    gm = g[g["t"].isin(multi)]
-    share = float((gm["s_min"] == 1).mean())
-    check("multi-day (train, date) groups that include station_no 1", share > 0.99, f"{share:.2%} of {len(gm)}")
-    del keys, g, gm
-
-    res["schedule rows / trains"] = f"{len(sched)} / {sched['train_no'].nunique()}"
-    dup_stops = sched.duplicated(["train_no", "station_no"]).sum()
-    bad_time = 0
-    for col in ("arrival_time", "departure_time"):
-        v = sched[col].dropna()
-        bad_time += int((~v.str.fullmatch(r"([01]\d|2[0-3]):[0-5]\d")).sum())
-    check("schedule duplicate stops", dup_stops == 0, int(dup_stops))
-    check("schedule bad time formats", bad_time == 0, bad_time)
-
-    lens = details["train_no"].str.len().value_counts().to_dict()
-    padded = details["train_no"].str.zfill(5)
-    dup_tn = padded[padded.duplicated(keep=False)]
-    res["train_details train_no lengths"] = lens
-    res["train_details duplicate train_no"] = f"{dup_tn.nunique()} numbers ({len(dup_tn)} rows)"
-    unmatched = set(sched["train_no"]) - set(padded)
-    check("schedule trains missing from train_details after padding", not unmatched, len(unmatched))
-    res["type_code counts"] = details["type_code"].value_counts().to_dict()
-    res["station names rows"] = len(names)
-
-    cnb = sched.loc[sched["station_name"] == "CNB", "train_no"].nunique()
-    check("trains stopping at CNB", cnb > 0, cnb)
-    renamed = pd.read_csv(ROOT / "config" / "station_renames.csv", dtype=str)
-    in_sched = set(sched["station_name"])
-    check("renames: new codes in schedule", set(renamed["new_code"]) <= in_sched,
-          sorted(set(renamed["new_code"]) - in_sched) or "all present")
-
-    write_card(res, fails)
-    print(json.dumps(res, indent=1, default=str))
-    print("FAILED: " + ", ".join(fails) if fails else "All checks passed.")
-    return 1 if fails else 0
+    return finish(checks, facts)
 
 
-def write_card(res: dict, fails: list) -> None:
-    REPORTS.mkdir(exist_ok=True)
-    lines = ["# Data card", "", "## Raw checks (pipeline/check_raw.py)", "",
-             "Source: Kaggle 'Indian Railways - Delay Dataset' (RXYDENXD), scraped from etrain.info. No licence stated: "
-             "academic use only, never committed.", "", "| Check | Result |", "|---|---|"]
-    for k, v in res.items():
-        flag = " **FAIL**" if k in fails else ""
-        lines.append(f"| {k} | {v}{flag} |")
-    card = REPORTS / "data_card.md"
-    rest = ""
-    if card.exists():  # keep the sections prepare.py writes
-        old = card.read_text(encoding="utf-8")
-        i = old.find("\n## Preparation")
-        rest = old[i:] if i >= 0 else ""
-    card.write_text("\n".join(lines) + "\n" + rest, encoding="utf-8")
+def finish(checks, facts):
+    failed = [c for c in checks if not c[1]]
+    lines = ["# Data card", "", "Written by `pipeline/check_raw.py` from `data/raw/`. Sources, licences and rules: design.md §2.", "",
+             f"**Checks: {len(checks) - len(failed)} of {len(checks)} passed.**", "",
+             "| Check | Result | Detail |", "|---|---|---|"]
+    lines += [f"| {name} | {'PASS' if ok else '**FAIL**'} | {detail} |" for name, ok, detail in checks]
+    lines += ["", "## Facts", "", "| Fact | Value |", "|---|---|"]
+    lines += [f"| {name} | {value} |" for name, value in facts]
+    REPORT.parent.mkdir(exist_ok=True)
+    REPORT.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    for name, ok, detail in checks:
+        print(f"[{'PASS' if ok else 'FAIL'}] {name}" + (f" ({detail})" if detail else ""))
+    print(f"\nWrote {REPORT.relative_to(ROOT)}")
+    return 1 if failed else 0
 
 
 if __name__ == "__main__":

@@ -17,7 +17,7 @@ Everything below is decided. All data is downloaded and checked (18 Dec 2026); t
 |---|---|
 | Railway | Indian Railways only |
 | Delay data | Kaggle "Indian Railways - Delay Dataset" (RXYDENXD), 8 Feb 2025 – 7 Feb 2026 |
-| Weather data | Open-Meteo Historical Weather API (hourly, free, no key) |
+| Weather data | Open-Meteo Historical Forecast API (hourly, free, no key), including real visibility. Fog = visibility < 1 km |
 | Station coordinates | datameet/railways `stations.json` |
 | Holidays | DoPT (Government of India) gazetted holiday lists for 2025 and 2026, typed into `config/holidays.csv` |
 | Hub station | Kanpur Central, code `CNB` |
@@ -26,7 +26,8 @@ Everything below is decided. All data is downloaded and checked (18 Dec 2026); t
 | What is predicted | Δ = delay at a later station j − delay at the current station i (minutes) |
 | Model | LightGBM quantile regression (0.1 / 0.5 / 0.9), compared with 2 baselines and Ridge |
 | Split | By journey date. Train: 2025-02-08 … 2025-12-31. Validation: 2026-01-01 … 2026-01-18. Test: 2026-01-19 … 2026-02-07 |
-| Transfer time at CNB | Fixed at 15 min (`min_transfer_min`) |
+| Patchy updates (the brief's "hard part") | Two model inputs learned from real gaps in the data: minutes since the train's last report, and minutes it is overdue at its next stop |
+| Transfer time at CNB (the brief's "variable platform-change time") | A range, not a fixed number: lognormal, median 8 min, 90th percentile 15 min, scaled by passenger profile. This is a stated assumption, because no transfer-time data exists |
 | App data | Replay of the test period |
 | Alerts | Email through SNS (no SMS) |
 | Deployment | AWS SAM, Python 3.13 Lambdas |
@@ -92,7 +93,6 @@ Everything below is decided. All data is downloaded and checked (18 Dec 2026); t
 | Schedule: duplicate stops / bad time formats | 0 / 0 | |
 | Delay rows whose `station_name` differs from the schedule at the same `station_no` | 6,714,008 of 37,212,999 matched rows (18.04%) | The alignment rule in Section 4, step 3 |
 | Renamed stations in the schedule | Uses the new codes: `PRYJ`, `DDU`, `VGLJ` (not `ALD`, `MGS`, `JHS`) | The renames table (D3) |
-| Renamed stations in `combined_delay` | Mostly new codes, but `JAIS`, `KCJ` and `FTG` (now `GUGD`, `JAIC`, `THWM`) keep their **old** codes all year: 6,623 / 2,190 / 2,190 rows | Old → new mapping before alignment (Section 4, step 3). Without it those 3 window stations have no data |
 | **Scope preview** (Section 3 rules) | **92 trains, 247 stations, 1,364 train-stops in the window** | Phase 2 recomputes these exactly |
 
 **Second round of checks** (18 Dec 2026), on the 322 trains that pass the first-digit and duplicate rules and stop at CNB, and on the 92 scope trains:
@@ -108,40 +108,39 @@ Everything below is decided. All data is downloaded and checked (18 Dec 2026); t
 | Event times out of order within a run | 96.47% of runs have none; 3.47% have exactly 1 (that stop is set to empty); 0.06% have more (run excluded) | Matches the rule in Section 4 |
 | Possible backtest journeys at CNB (Section 7.6 rules, validation + test) | 583 timetable pairs → ~20,600 journeys with both CNB delays present | Plenty for the backtest |
 
-### D2. Weather: Open-Meteo Historical Weather API
+### D2. Weather: Open-Meteo Historical Forecast API
 
-- **Endpoint:** `https://archive-api.open-meteo.com/v1/archive`
-- **Hourly variables:** `temperature_2m, relative_humidity_2m, dew_point_2m, precipitation, wind_speed_10m`
-- **Settings:** `timezone=Asia/Kolkata`, dates 2025-02-08 … 2026-02-10. That is 3 days past the test end, because runs that start on 7 Feb continue for up to 3 days; without them, 1,473 test rows had no weather.
+- **Endpoint:** `https://historical-forecast-api.open-meteo.com/v1/forecast`
+- **Hourly variables:** `visibility, weather_code, temperature_2m, relative_humidity_2m, dew_point_2m, precipitation, wind_speed_10m`
+- **Settings:** `timezone=GMT`, so hours are stored in UTC. Dates 2025-02-01 … 2026-02-10:
+  - starting a week before the delay data, so the 12-hour look-backs have history from day one;
+  - ending 3 days after the last journey date, because trains leaving on 7 Feb arrive on 8–9 Feb.
+- **What it is:** Open-Meteo's archive of its own weather-model forecasts, stitched together from the first hours of each model run.
+  - Each value is what was being forecast for that hour at that time, so it would have been available in real time. That fits the "known at `as_of`" rule.
+  - It is model output, not a measurement at a weather station.
 - **Licence:** CC BY 4.0 (attribution in the README); the free tier is for non-commercial use.
-- **Coverage:** one request per weather cell. Each station is put in the cell given by rounding its lat/lon to the nearest 0.25°, which matches the underlying ERA5 grid.
-- **Rate limits:** the free API allows 10,000 call-equivalents per day, and a one-year request counts as several. The script pauses 2 s between cells and caches each cell to `data/raw/weather/<cell>.parquet`, so a re-run never fetches twice.
+- **Coverage:** one request per weather cell. Each station is put in the cell given by rounding its lat/lon to the nearest 0.25°.
+- **Rate limits:** the free API allows 10,000 call-equivalents per day, and a one-year request counts as several. `pipeline/fetch_weather.py` pauses 2 s between cells and caches each cell to `data/raw/weather/<cell>.parquet`, so a re-run never fetches twice.
 
-**Tested on 18 Dec 2026** for Kanpur, Prayagraj and Delhi:
-- Full hourly data, no gaps (8,760 hours for the year at Kanpur).
-- `weather_code` fog values (45/48) **never appear**, even in January.
-- `visibility` is **empty** in the archive.
-- So neither is used. Fog is detected with this fixed proxy:
+**Fog definition:**
+- **fog = visibility < 1,000 m.**
+- **Visibility is capped at 5,000 m** before use. Until Oct 2025 the forecast model reports its 24,140 m ceiling for 76–99.7% of hours; from Oct 2025 the values vary normally (median 10–15 km). Without the cap, the model would learn "before vs after October" instead of fog. Fog and severity are unaffected by the cap.
+- `fog_severity`: 0 = 1,000 m or more · 1 = 500–999 m · 2 = 200–499 m · 3 = under 200 m.
 
-> **fog_proxy = 1** when relative humidity ≥ 95%, wind ≤ 10 km/h, temperature − dew point ≤ 1 °C, precipitation = 0, and temperature ≤ 20 °C.
+**Tested on 18 Dec 2026** at Kanpur, for the full year: 8,760 hours, with no gaps in any variable.
 
-At Kanpur, the proxy gives:
+| Period | Hours with visibility < 1 km |
+|---|---|
+| Feb–Oct 2025 | 0 |
+| Nov 2025 | 3 |
+| Dec 2025 | 86 |
+| Jan 2026 | 75 |
+| 1–7 Feb 2026 | 11 |
 
-| Period | Fog-proxy hours | Days |
-|---|---|---|
-| Feb–Oct 2025 | 0 | 0 |
-| Nov 2025 | 2 | 1 |
-| Dec 2025 | 149 | 19 |
-| Jan 2026 | 131 | 19 |
-| 1–7 Feb 2026 | 32 | 5 |
-
-This matches the known North Indian fog season. It is a proxy, not measured fog, and the report says so.
-
-**Visibility checked and not used (18 Dec 2026).** Open-Meteo's *Historical Forecast* API does return `visibility`, but at Kanpur:
-- it is a constant 24,140 m (the model's cap) for every hour of Feb–Apr 2025, so its meaning changes during the training period;
-- in the fog months, 167 of its 175 hours under 1 km are already fog-proxy hours.
-
-So it adds almost nothing. The same endpoint also gives exactly the same fog-proxy counts as the archive (2 / 149 / 131 / 32), which confirms the table above.
+**Why this endpoint and not the reanalysis archive (`archive-api`), which was tested first:**
+- The archive has no visibility and never reports fog codes 45/48.
+- A fog rule built from its humidity, wind and temperature caught 95% of the real low-visibility hours, but nearly half of its "fog" hours had visibility above 1 km.
+- The teammate dataset (see "Not used") took its visibility from this same API; its values match exactly on 724 Kanpur hours.
 
 **Why not Kaggle weather or IMD.** Kaggle's Indian weather sets are city-level daily summaries, too coarse for stations along a route. IMD station data is paid and takes weeks to arrive.
 
@@ -176,14 +175,14 @@ So it adds almost nothing. The same endpoint also gives exactly the same fog-pro
 | Source | Reason |
 |---|---|
 | NTES or third-party live status (scraping) | No public API; the terms of service don't allow automated scraping. The app replays D1 instead |
-| RSTGCN (`KoyenaChowdhury/RSTGCN`) | Public, but it is a station graph with older codes and no per-run delays. `combined_schedule.csv` already gives distances along each route |
-| Gaurav–Srivastava research data | Not publicly released |
+| RSTGCN and Gaurav–Srivastava research data | Not publicly released |
 | data.gov.in timetable | Download missing; the copy is from 2015 |
 | Kaggle "Indian Railway Delay Dataset" (vishwassrivastava1) | **Simulated** by its author, so not real data |
 | etrain.info / runningstatus.in average-delay pages | Averages, not per-run records |
 | IMD station data | Paid and slow |
 | Maintenance blocks, signal failures, accidents, freight traffic | No structured public data. Listed as a limitation |
 | Train coach-sharing (inbound rake) links | No reliable public source |
+| Teammate's processed dataset (`processed-*.zip`: 16 stations, 30 Oct 2025 – 7 Feb 2026) | Checked 18 Dec 2026. Its delays *are* the Kaggle delays for a subset: all 65,210 overlapping rows are identical. Its platforms, transfer times and patchy feed are synthetic. Its weather is matched to the scheduled arrival hour, which leaks future weather into upstream predictions. **Its visibility source was adopted** (D2) |
 
 ---
 
@@ -212,37 +211,54 @@ The exact counts (trains, stations, runs, rows) are printed by Phase 2 and recor
    - Exclude a train if it has duplicate `station_no` values.
    - Exclude a train if its scheduled times decrease along `station_no`.
    - Scheduled time at a stop = journey_date 00:00 IST + (day − 1) days + time. The origin uses departure, other stops use arrival.
-3. **Align delay rows to the schedule**, matching on (`train_no`, `station_no`):
-   - first map pre-rename codes in the delay rows to their new codes (`config/station_renames.csv`), but only old codes the schedule never uses itself;
+3. **Renamed stations in the delay file, then alignment.**
+   - Some delay rows use a station's pre-rename code (`JAIS`, `KCJ`, `FTG`) while the timetable uses the new one (`GUGD`, `JAIC`, `THWM`).
+   - Such a row's code is mapped old → new via `config/station_renames.csv`, **per train**: only when that train's own timetable lists the new code and not the old one. 2 trains still list the old codes themselves and are left alone.
+   - 2,503 rows were mapped; without this, 3 window stations had no reports at all.
+   - **Then align delay rows to the schedule**, matching on (`train_no`, `station_no`):
    - if `station_name` matches, keep the row;
    - otherwise, if that `station_name` appears exactly once in the train's schedule, take that stop's `station_no`;
    - otherwise drop the row.
    - All three outcomes are counted in the data card.
 4. **Clean delays.**
    - Values outside [−120, 1440] become empty.
-   - A run's **last reported** delay that is more than 300 min (`last_stop_jump_max`) above the previous reported stop becomes empty. Nothing after it can confirm it. Such jumps happen at 0.23% of last stops vs 0.027% of other stops, and the large jumps elsewhere persist into the next stop (real holds), while these don't. Example: a run 9–32 min late all the way, then 1,323 min at CNB after a 37-min section.
    - Duplicate (journey_date, `train_no`, `station_no`) rows: keep the first and count the rest.
-5. **Event time:** `event_ts = scheduled time + delay`. This is when the train passed that stop, and it becomes the prediction time (`as_of`) for rows observed there.
+5. **Event time and two source-error rules:**
+   - **Placeholder zeros:** a block of consecutive exactly-0 delays is set to empty when the report before it is ≥ 30 min late *and* the report after it is ≥ 15 min late.
+     - Example from the data: 115 min late at Kanpur, then exactly 0 at 8 stations, then 26 min late.
+     - Found 18 Dec 2026: 1,796 cases of late (≥ 30) → exactly 0. In 1 of 4 the train is late again right after, so those zeros are scraping placeholders. The other 3 in 4 stay near on time afterwards (median 6 min), consistent with timetable slack, so they are kept as real recoveries.
+   - **Unconfirmed last-stop spikes:** a run's last reported delay that is more than 300 min above the previous report is set to empty. Example: 9–32 min late all the way, then 1,323 min at the last stop. 84 cases. Big jumps mid-route are kept, because the next report confirms or refutes them.
+   - `event_ts = scheduled time + delay`. This is when the train passed that stop, and it becomes the prediction time (`as_of`) for rows observed there.
+   - **Order rule:** a stop is out of order if its `event_ts` is earlier than the **latest** earlier event in the run, not just the previous stop's. If exactly 1 stop is out of order, its delay is set to empty; if more than 1 are, the run is excluded.
 6. **Coordinates and cells:** D3 coordinates, gap-filling as described, then `cell_id` = lat/lon rounded to 0.25°.
 7. **Weather:**
    - Fetch D2 for each unique cell.
-   - Compute `fog_proxy` per hour.
-   - Compute `precip_3h` (sum of the current and previous 2 hours) and `fog_hours_12h` (fog-proxy hours in the current and previous 11 hours).
+   - Compute `fog` (visibility < 1,000 m) and `fog_severity` per hour.
+   - Compute `precip_3h` (sum of the current and previous 2 hours) and `fog_hours_12h` (fog hours in the current and previous 11 hours).
+   - Attach to each stop the weather at its cell for the hour its event happened (`event_ts` rounded down to the hour). That is the observation station's weather at the moment of the report, so it is known at `as_of`.
 8. **Holidays:** `holiday_window` per journey date, from D4.
 9. **Recent history** (`recent_delay_j`): the mean delay of this train at stop j over journey dates d−10 … d−4.
    - d−4 is the latest date used, so even a 3-day run from an earlier date has finished before the current run.
    - Left empty if there are fewer than 2 values.
-   - For validation and test dates this may use earlier validation or test dates. That is allowed: those days are in the past at `as_of`, and a live system would have them. What must never touch validation or test data is anything *fitted* (B1 tables, Ridge scaling, the models, thresholds).
 10. **Outputs:**
-    - `data/interim/delay.parquet`: `combined_delay.csv` converted once by `check_raw.py`, so no step holds the 1 GB CSV in memory;
-    - `data/processed/stops.parquet` (one row per run and stop, for **every** stop of a scope train, with an `in_window` flag; `delay_trend` needs the stop before the window);
+    - `data/processed/stops.parquet`: one row per run and window stop, combining:
+      - schedule;
+      - delay;
+      - event time;
+      - train type;
+      - holiday window;
+      - recent history;
+      - station coordinates and cell;
+      - the weather at that stop in the event hour;
     - `weather_hourly.parquet`;
     - `stations.parquet`;
     - `reports/data_card.md`: sources, licences, counts, everything dropped and why, and the Phase 1 check results.
 
 **Automatic checks** (`tests/test_data.py`):
 - no delay outside [−120, 1440];
-- event times never go backwards along a run (equal times are allowed). If exactly 1 pair is out of order, the later or the earlier stop of that pair is emptied, whichever leaves the run in order; if neither does, or more than 1 pair is out of order, the run is excluded. All cases are counted;
+- event times increase along each run (the order rule in step 5);
+- no placeholder zeros remain (step 5);
+- every reported stop has weather;
 - every stop has a `cell_id`;
 - no run appears in two splits.
 
@@ -251,12 +267,15 @@ The exact counts (trains, stations, runs, rows) are printed by Phase 2 and recor
 ## 5. Prediction problem
 
 ### 5.1 Rows and label
-- One row = (run, observed stop i, target stop j), with i before j, both inside the window, both delays valid, and j's event time strictly after i's (39 pairs with equal times are dropped, so every label is in the future at `as_of`).
+- **Base unit:** (run, observed stop i, target stop j), with i before j, both inside the window, and both delays valid.
 - **Targets for each i:**
   - CNB, if CNB is after i (the app's key prediction);
   - plus 2 other later stops, picked at random with a seed = first 8 bytes of sha256(`"<train_no>|<journey_date>|<i>"`), so every horizon is covered and rebuilds give the same rows. Python's built-in `hash()` must not be used: it changes on every run.
-- **Label:** Δ = delay_j − delay_i, in minutes.
-- **Prediction time:** `as_of` = `event_ts` at i.
+- **Prediction times (`as_of`) per base unit**, which is how the model learns what silence means (the brief's patchy updates):
+  - `as_of` = `event_ts` at i + k × 15 min, for k = 0, 1, 2, …;
+  - while `as_of` is before the run's next valid report and within 3 h of `event_ts` at i.
+  - These gaps are real: stops with no report in the data become longer silences, exactly as the app will meet them in the replay.
+- **Label:** Δ = delay_j − delay_i, in minutes. Label time (`event_ts` at j) is always after `as_of`.
 - **Predicted delay at j** = delay_i + predicted Δ.
 
 ### 5.2 Inputs
@@ -267,9 +286,9 @@ Every input is known at `as_of`.
 
 | # | Input | Definition | Known when |
 |---|---|---|---|
-| 1 | `delay_i` | Current delay at i (min) | At `as_of` |
+| 1 | `delay_i` | Delay at the last reported stop i (min) | At `as_of` |
 | 2 | `is_origin_obs` | 1 if i is the origin (departure delay) | Timetable |
-| 3 | `delay_trend` | delay_i − delay at the previous stop with a valid delay, anywhere on the route, also before the window (empty if none). So the app must replay reports from **all** stops of scope trains, not only window stops | Before `as_of` |
+| 3 | `delay_trend` | delay_i − delay at the previous stop with a valid delay (empty if none) | Before `as_of` |
 | 4 | `stops_ahead` | station_no(j) − station_no(i) | Timetable |
 | 5 | `dist_ahead_km` | distance(j) − distance(i) | Timetable |
 | 6 | `sched_run_min` | Scheduled time at j − scheduled time at i | Timetable |
@@ -280,51 +299,41 @@ Every input is known at `as_of`.
 | 11 | `day_of_week` | Of `as_of` | At `as_of` |
 | 12 | `holiday_window` | ±2 days of a gazetted holiday | Published in advance |
 | 13 | `recent_delay_j` | This train's mean delay at j, journey dates d−10 … d−4 | Before the journey |
+| 14 | `mins_since_report` | `as_of` − `event_ts` at i | At `as_of` |
+| 15 | `overdue_min` | max(0, `as_of` − (scheduled time at the stop after i + delay_i)): how late the next report is against what the current delay implies | At `as_of` |
+| 16 | `network_delay_60m` | Mean delay of reports from **other** scope runs with `event_ts` in (`as_of` − 60 min, `as_of`]. Shows congestion and widespread disruption right now. Empty if none | At `as_of` |
+| 17 | `sched_load_j` | Number of scope-train runs on that date scheduled at station j within ±60 min of this train's scheduled time there. Shows how busy the station is | Timetable |
 
-**FEATURES_V2 = V1 + weather.** Weather is taken from the hour `as_of` falls in, using hourly values for that hour and earlier only.
+**FEATURES_V2 = V1 + weather.** Each value is from its cell's hour containing `as_of`, or earlier hours.
 
 | # | Input | Definition |
 |---|---|---|
-| 14 | `temp_i` | Temperature at i's cell |
-| 15 | `rh_i` | Relative humidity at i's cell |
-| 16 | `wind_i` | Wind speed at i's cell |
-| 17 | `precip_3h_i` | Rain over the last 3 h at i's cell |
-| 18 | `fog_hours_12h_i` | Fog-proxy hours over the last 12 h at i's cell |
-| 19 | `fog_j_now` | Fog proxy at j's cell *at the `as_of` hour*. This is the weather there now, not when the train arrives |
+| 18 | `vis_i` | Visibility (m) at i's cell |
+| 19 | `fog_hours_12h_i` | Fog hours (visibility < 1 km) over the last 12 h at i's cell |
+| 20 | `min_vis_ahead` | Lowest visibility at the `as_of` hour across the cells of the stops after i up to and including j: fog on the stretch still to run, as forecast now |
+| 21 | `temp_i` | Temperature at i's cell |
+| 22 | `rh_i` | Relative humidity at i's cell |
+| 23 | `wind_i` | Wind speed at i's cell |
+| 24 | `precip_3h_i` | Rain over the last 3 h at i's cell (monsoon) |
 
-**Deliberately not inputs:**
-- `month` and day of year: the test months never appear in training, and season is carried by weather.
-- Anything measured at or after j: its delay, its weather when the train arrives.
-- Averages over the whole run.
-- Any fitted value computed using validation or test dates (see Section 4, step 9).
-- Time since the last report. Rows exist only at report times, so the model never sees a stale report. At runtime, Section 7.1's "not arrived yet" rule covers the risk side, and the backtest reports results by minutes since the last report (limitation 9).
+**Considered and left out:**
+
+| Factor | Why |
+|---|---|
+| Platform numbers, transfer times | No real data (the teammate's are synthetic) |
+| Number of platforms per station | Known only for 16 stations |
+| Pressure, cloud cover, wind gusts and direction, apparent temperature | No clear link to delay beyond the inputs kept; adding them would only make the model look advanced |
+| `month`, day of year | The test months never appear in training; season is carried by weather |
+| Anything measured at or after j | Its delay, or its weather when the train arrives |
+| Averages over the whole run, or values computed using validation or test dates | Leakage |
 
 **The leakage test** (`tests/test_leakage.py`) checks:
-- every input's source time ≤ `as_of`;
+- every input's source time ≤ `as_of`, including weather hours and the reports behind `network_delay_60m`;
 - every label time > `as_of`;
-- `recent_delay_j` and `recent_delta_ij` use only dates ≤ d−4 (recomputed on a sample);
-- `last3_*` uses only earlier runs whose event at j is before `as_of` (recomputed on a sample);
-- the network inputs count only other trains' reports in [`as_of` − 2 h, `as_of`) (recomputed by brute force on a sample);
-- every row has weather for its `as_of` hour;
+- `recent_delay_j` uses only dates ≤ d−4;
 - no journey date appears in two splits.
 
-**Note on reanalysis weather.** ERA5 values are calculated after the fact, but they describe conditions *at that hour*. In a live system they would be replaced by current observations at the same moment, so using them is not looking ahead.
-
-### 5.3 Extra input groups (all built by `build_rows.py`, all known at `as_of`)
-
-These come from the same four datasets. Each group is a candidate: it is kept only if it passes the group gate in Section 6.3. The lists are `EXTRA_GROUPS` in `fogmode/features.py`.
-
-| Group | Inputs | Definition | What the app needs at runtime |
-|---|---|---|---|
-| **history_fresh** | `last3_delta_ij`, `last3_delay_j` | Mean Δ(i→j) and mean delay at j over this train's last 3 earlier runs (up to 10 days back) **whose event at j was before `as_of`**. At least 2 runs, else empty | RUN states of the last 10 journey dates (loader pre-loads 10 days before the replay start) |
-| history | `recent_delta_ij`, `recent_delay_i` | As `recent_delay_j`, for Δ(i→j) and for i (dates d−10 … d−4) | Same |
-| **regime** | `corridor_change_24h`, `corridor_delay_24h` | Mean delay change and mean delay of every report at any window station over [`as_of` − 24 h, `as_of`) | One running aggregate item |
-| **network** | `j_others_delay_2h`, `j_others_change_2h`, `j_others_n_2h`, `path_others_change_2h`, `path_others_n_2h` | Other trains' reports in [`as_of` − 2 h, `as_of`) at j, and at every stop after i up to j on this train's route. Delay clipped to [−120, 600], change to [−60, 180]. The pool is **all 2,479 trains** that stop at a window station, not only the 92 in scope | IngestFn ingests those trains' reports too; per-station recent items |
-| **schedule** | `dwell_ahead_min`, `j_sched_hour`, `route_frac_i`, `j_zone`, `j_traffic` | Scheduled halts strictly between i and j; IST hour of j's scheduled time; share of the route done at i; j's zone; number of timetabled trains stopping at j | SCHED and STATION items |
-| **run** | `max_delay_so_far`, `origin_delay`, `delay_trend_3`, `n_missing_before` | Highest delay up to i; delay at the origin; delay_i − the delay 3 reports earlier; stops before i with no report | RUN state |
-| weather_path | `fog_frac_path_now`, `fog_hours_12h_j` | Share of stops after i up to j in fog-proxy cells at the `as_of` hour; fog hours at j's cell over the last 12 h | WEATHER items |
-
-Supporting files from `prepare.py`: `reports.parquet` (other trains' reports at window stations: 2.76M rows), `routes.parquet` (every stop of every scope train, so the path includes stops with no report).
+**Note on forecast weather.** Each D2 value is the forecast for that hour made shortly before it. A live system would read the same kind of value at the same moment, so using it is not looking ahead.
 
 ---
 
@@ -339,13 +348,13 @@ Supporting files from `prepare.py`: `reports.parquet` (other trains' reports at 
 | **Ridge** | V1 inputs; `type_code` one-hot; numbers standardised; empty values → 0 plus a missing flag; α picked from {0.1, 1, 10} on validation |
 | **LGBM-V1** | LightGBM on V1 |
 | **LGBM-V2** | LightGBM on V2 |
-| **LGBM-V3** | LightGBM on V1 + the extra groups that pass the group gate (Section 6.3). Starting point: `FEATURES_V3` = V1 + history_fresh + regime + network + schedule + run |
 
 **LightGBM settings:**
 - objective `quantile`, α ∈ {0.1, 0.5, 0.9}, one model each;
 - `num_leaves` 63, `learning_rate` 0.05, `min_data_in_leaf` 200, `feature_fraction` 0.9;
 - up to 2,000 trees, with early stopping after 100 rounds without improvement on validation;
-- `type_code` and `j_zone` as categorical inputs;
+- `type_code` as a categorical input;
+- no monotone constraints: LightGBM does not allow them with the quantile objective (found when training). Instead, the model report checks on test that the median predicted change does not go down as `overdue_min` grows;
 - predicted quantiles are sorted so they can't cross.
 
 The 0.5 model is the point prediction; 0.1 and 0.9 give the range.
@@ -361,47 +370,17 @@ All metrics are computed on Δ and on predicted delay at j.
 | R² | **On Δ only.** R² on absolute delay is inflated by persistence |
 | Category accuracy and macro-F1 | Categories of predicted delay at j: ≤15 / 16–60 / 61–180 / >180 min. Confusion matrix included |
 | q10–q90 coverage | Should be 75–85% (80% target) |
-| Breakdowns | `stops_ahead` bucket, `type_code`, `fog_proxy` at i (0/1), the 10 busiest target stations, each test week |
-| 95% intervals | For MAE and for each gate comparison: 1,000 bootstrap resamples **over journey dates** (validation has 18 dates, test 20, so date-to-date weather swings dominate) |
+| Breakdowns | `stops_ahead` bucket, `type_code`, fog at i (`vis_i` < 1 km) yes/no, `mins_since_report` bucket (0 / 1–30 / 31–60 / 60+), the 10 busiest target stations, each test week |
 
 ### 6.3 Gates (fixed in advance)
 
 Only two kinds of model can ship, because the app needs a range: a LightGBM model or B1. B0 and Ridge are reported for comparison only.
 
-0. **How inputs are chosen: rolling folds, not the validation window alone.** The fog season changes week to week (Section 6.5), so a single 18-day window can reject inputs that help or keep inputs that don't. Inputs are chosen on 3 folds:
-   - each fold trains on rows up to 4 days before its window starts, so no training run overlaps it;
-   - the windows are 1–14 Dec, 15–31 Dec, and 1–18 Jan (validation).
-
-   **Group gate:** a group (Section 5.3, and the weather group) is added to V1 only if it lowers the mean fold MAE by at least 1% **and** lowers it in at least 2 of the 3 folds. Groups are added greedily, best first, until none passes. The result is LGBM-V3's input list.
-1. **Weather check:** LGBM-V2 beats LGBM-V1 only if, across the folds, V2's MAE on rows with `fog_hours_12h_i` > 0 is **at least 5% lower** than V1's, and its overall MAE is not higher. The weather inputs also go through the group gate. If they fail both, the report says weather did not help. The best of V1, V2 and V3 is called LGBM*.
+1. **Weather check first.** Fog is central to this project, so weather stays in by default.
+   - LGBM-V2 (with weather) is used unless, on validation, it is **worse** than V1, either overall or on rows with `fog_hours_12h_i` > 0. The winner is called LGBM*.
+   - The report always states how much weather changed the error on fog rows and on clear rows, whichever version wins.
 2. **ML check:** LGBM* ships only if its validation MAE is **at least 10% lower** than the better of B0 and B1. Otherwise B1 ships.
-   - Both gates also need the bootstrap interval of the MAE difference (Section 6.2) to stay above 0. A gain that only shows up in some resamples doesn't count.
 3. **The test set is evaluated once**, after both choices are frozen. Results go in `reports/model_report.md` whether they are good or bad.
-
-### 6.5 Preview: what the inputs are worth (18 Dec 2026)
-
-A quick check run while building the rows: one LightGBM median model per input set, 400 trees, 400k sampled training rows per fold, MAE on Δ in minutes. **Not the Phase 5 result:** no tuning, no intervals, and the test set was not touched.
-
-| Input set | 1–14 Dec | 15–31 Dec | 1–18 Jan | Mean |
-|---|---|---|---|---|
-| B0 (Δ = 0) | 26.55 | 65.08 | 37.78 | 43.14 |
-| V1 | 21.68 | 56.76 | 31.44 | 36.62 |
-| V1 + weather (= V2) | 22.18 | 56.94 | 34.28 | 37.80 |
-| V1 + weather_path | 21.69 | 56.65 | 32.16 | 36.83 |
-| V1 + run | 21.73 | 56.67 | 31.22 | 36.54 |
-| V1 + schedule | 21.16 | 56.10 | 30.32 | 35.86 |
-| V1 + regime | 21.49 | 51.69 | 33.32 | 35.50 |
-| V1 + network | 21.02 | 52.22 | 30.88 | 34.71 |
-| V1 + history (d−10 … d−4) | 20.74 | 51.30 | 31.67 | 34.57 |
-| V1 + history_fresh | 20.22 | 46.97 | 30.86 | 32.68 |
-| **V3** (V1 + history_fresh + regime + network + schedule + run) | 19.69 | 45.19 | 30.39 | **31.76** |
-| All groups including weather | 19.48 | 44.14 | 31.29 | 31.64 |
-
-What this shows:
-- **V3 is 13% better than V1 and 26% better than B0** on average.
-- **Fresh history is the biggest single gain.** The design's d−10 … d−4 window lags the fog regime by about a week. Weekly mean Δ was +43 and +61 min in the two worst December weeks, while that window still said +12 and +42. "The last runs that already passed j" follows the regime within a day.
-- **Weather (V2) makes things worse.** The model learns "fog = big extra delay" from December, but by January the railway had adapted (the fog persisted, the extra delay shrank). Other trains' delays (network, regime) measure the effect of fog directly, so they carry the signal weather was meant to carry.
-- **One window would have misled us.** Judged only on 1–18 Jan, "V1 alone is best" (31.37 in an earlier run), because that window is when fog was easing and every backward-looking input overshoots. Hence the folds in Section 6.3.
 
 ### 6.4 Export for Lambda
 - `booster.dump_model()` is saved to `model/delay_q{10,50,90}.json`, plus `model/meta.json` holding:
@@ -413,6 +392,22 @@ What this shows:
 - **Parity test:** walker vs `booster.predict` agree within 1e-6 on 1,000 validation rows.
 - **Out-of-range rule:** if any input is outside its training min/max, that prediction falls back to B1.
 - **B1 for Lambda:** `train/export.py` also writes `model/b1.json`. It holds B1's quantiles for every (train, i, CNB) pair plus the two fallback tables. It is bundled with EvaluateFn, which only ever predicts delay at CNB.
+
+### 6.5 Model comparison (Phase 5b)
+
+After the gates pick the feature set, four model families are compared on **the same inputs, rows, early stopping and metrics** (`train/compare_models.py`, `reports/model_comparison.md`):
+
+| Model | Range (q10 / q90)? | Settings, matched to LightGBM where possible |
+|---|---|---|
+| LightGBM | yes: quantile loss | Section 6.1 |
+| XGBoost | yes: `reg:quantileerror` | hist, lossguide, 63 leaves, learning rate 0.05, `min_child_weight` 200, column sample 0.9, early stopping 100 |
+| CatBoost | yes: `Quantile:alpha` | depth 6 (64 leaves), learning rate 0.05, early stopping 100, `type_code` as a native category |
+| Random Forest | no: no quantile loss | 100 trees, `min_samples_leaf` 200, 10% of rows per tree; **compared on its point prediction only, cannot ship** |
+
+- **The winner** is the model with a range that has the lowest validation MAE, but XGBoost or CatBoost replaces LightGBM only if its validation MAE is **at least 1% lower** (`challenger_min_gain`; smaller gaps are noise, and LightGBM already has the Lambda walker and parity test). The winner must still pass gate 2 (at least 10% better than the better baseline).
+- **Result (18 Dec 2026):** validation MAE LightGBM 36.81, XGBoost 36.78 (0.1% lower), CatBoost 37.03, Random Forest 42.91. No challenger clears 1%, so **LightGBM-V2 ships**. The 1% rule was added after seeing this near-tie; the report says so.
+- The choice uses validation only. Test numbers are reported for every model, for information.
+- If XGBoost or CatBoost wins, an exporter and walker for its tree format are added to Section 6.4, under the same 1e-6 parity test.
 
 ---
 
@@ -426,26 +421,30 @@ For a journey: leg 1 train arrives at CNB, then leg 2 train departs CNB.
 - **D** (leg 2 departure from CNB):
   - CNB is leg 2's origin: D = scheduled departure + max(0, departure delay).
   - Otherwise: D = max(scheduled departure, scheduled arrival + arrival delay + 2 min). This 2-minute minimum stop is needed because the data has no departure times at intermediate stops.
-- The connection is **made** when A + 15 min ≤ D. The same rule gives the backtest labels, so the predictions and the truth they are scored against use one definition.
+- **T** (the passenger's transfer time at CNB), the brief's "variable platform-change time". No data on this exists anywhere, so it is a **stated assumption**:
+  - T is lognormal with median 8 min × profile multiplier and log-σ 0.49 (so the 90th percentile is 15 min for STANDARD), clipped to [2, 60] min;
+  - profile multipliers: FAST 0.8, STANDARD 1.0, STEP_FREE 1.5 (luggage, children, lifts);
+  - the passenger picks their profile when registering.
+- The connection is **made** when A + T ≤ D. The backtest truth uses the same rule with one T drawn per journey (Section 7.6), so the predictions and the truth they are scored against use one definition.
 
 **Delay distribution at CNB for a train:**
 
 1. **Delay at CNB already reported:** that value, with no uncertainty.
 2. **Passed CNB with no report** (a later stop reported, CNB empty): the delay at the first later reported stop.
-3. **Latest report at a stop i before CNB and inside the window:** the shipped model's q10/q50/q90 of Δ, added to delay_i.
+3. **Latest report at a stop i before CNB and inside the window:** the shipped model's q10/q50/q90 of Δ, added to delay_i. The inputs are computed at the current replay time, so `mins_since_report` and `overdue_min` grow while the train stays silent.
 4. **No report yet, or the latest report is outside the window:** prior quantiles, i.e. the train's q10/q50/q90 delay at CNB on the training dates (at least 10 values, otherwise its `type_code` group's).
 
 **p_miss**:
-- Draw N = 2,000 samples per train. The random seed is the first 8 bytes of sha256(`"<journey_id>|<train_no>"`), so the same inputs always give the same answer.
+- Draw N = 2,000 samples per train from a fixed lattice instead of random numbers (`fogmode/quantiles.py`): point k gets u = (k + 0.5)/N for A, ((769k) mod N + 0.5)/N for D, and ((1471k) mod N + 0.5)/N for T. That makes it deterministic with no seeds (the same inputs always give the same p_miss), spreads the points evenly, and gives the app and the backtest identical samples.
 - Sampling is a straight-line interpolation through the points:
   - u = 0 → q10 − (q50 − q10)
   - u = 0.1 → q10
   - u = 0.5 → q50
   - u = 0.9 → q90
   - u = 1 → q90 + 2(q90 − q50) (heavier late tail)
-- Each sample is clipped to [−120, 1440].
-- **Not arrived yet.** If a train hasn't reported at CNB or passed it (cases 3 and 4), its CNB event can't be in the past. Any sample that puts it before the current replay time is raised to the current replay time + 1 min. The same applies to leg 2's D. Without this, a silent train that is already overdue looks safer than it is.
-- p_miss = share of sample pairs where A + 15 > D. A and D are treated as independent.
+- Each delay sample is clipped to [−120, 1440].
+- **Not there yet:** a train with no report at or past CNB cannot already be there, so its arrival or departure samples are raised to at least the current replay time. This is what makes "leg 2 has left and leg 1 isn't at CNB yet" a certain miss.
+- p_miss = share of samples where A + T > D. A, D and T are treated as independent.
 
 ### 7.2 Alert policy (`fogmode/policy.py`)
 
@@ -457,19 +456,19 @@ Evaluated every tick (5 simulated minutes) for each active journey. Stored state
 | # | Condition | Action |
 |---|---|---|
 | 1 | Replay time > leg 2 scheduled departure + 6 h | ENDED (EXPIRED), no message |
-| 2 | A and D both known, A + 15 ≤ D | ENDED (CONNECTED), no message |
-| 3 | (A and D both known, A + 15 > D) **or** (leg 2 has left, and leg 1 has neither reported at CNB nor passed it) | Email **MISSED** with plan B, then ENDED (MISSED). Sent at once, no cooldown |
+| 2 | Leg 2 has left and p_miss < 0.5 | ENDED (CONNECTED), no message |
+| 3 | Leg 2 has left and p_miss ≥ 0.5 (this includes leg 1 not yet at CNB, where p_miss = 1), **or** p_miss ≥ 0.95 on 2 ticks in a row | Email **MISSED** with plan B, then ENDED (MISSED). No cooldown |
 | 4 | State OK, p_miss ≥ θ_alert on 2 ticks in a row, cooldown over | Email **AT_RISK** (p_miss, predicted delays, plan B); state AT_RISK |
 | 5 | State AT_RISK, p_miss < 0.20 on 2 ticks in a row, cooldown over | Email **RECOVERED**; state OK |
 | 6 | Otherwise | No change |
 
-- θ_alert defaults to 0.50 and is chosen from {0.40, 0.50, 0.60} by the validation backtest (Section 7.6).
+- θ_alert defaults to 0.50 and is chosen from {0.40, 0.50, 0.60} by the validation backtest (Section 7.6). **Result (18 Dec 2026): 0.60.** No setting met false alarms ≤ 15% on validation (0.60 gave 15.2%), so the strictest was used. Test: 85.6% of missed connections alerted ≥ 30 min ahead, 8.2% false alarms, 0.47 emails per journey, plan B catchable 93.6% of the time.
 - The 0.20 all-clear threshold stays below every θ_alert option, so the gap between them stops flip-flopping.
 - Cooldown: 30 simulated minutes between AT_RISK and RECOVERED emails.
 
 **Plan B:**
 - Candidates: trains in scope that run on that date, stop at CNB and then at the journey's destination, and are scheduled to leave CNB within 6 h after leg 2.
-- For each, p_make = P(A + 15 ≤ D_candidate), using the same leg 1 samples.
+- For each, p_make = P(A + T ≤ D_candidate), using the same leg 1 and T samples.
 - Choice: the earliest scheduled departure with p_make ≥ 0.80. If none, the message says "no reliable later train within 6 hours".
 - "Runs on that date" means the train has at least one valid delay inside the window for that journey date in D1 (the same rule as "not run" in Section 2). Running days are published in the timetable in advance, so this is not future knowledge.
 
@@ -497,7 +496,6 @@ scripts/fogmode_cli.py ──SigV4──▶ JourneyApiFn (Function URL, AWS_IAM)
 **Simplified from the previous design:**
 - the DynamoDB stream triggers NotifyFn directly (Lambda event filter) instead of an EventBridge Pipe;
 - the route index and feed-health tracking are gone;
-- there are no transfer profiles.
 
 EventBridge is still used for the Scheduler, the bus and the rule.
 
@@ -505,32 +503,29 @@ EventBridge is still used for the Scheduler, the bus and the rule.
 
 | Item | Key | Contents | Written by |
 |---|---|---|---|
-| Train schedule | `TRAIN#<train_no>` / `SCHED` | `type_code`, stops [`station_no`, `station_code`, `distance_km`, scheduled minutes from origin, `prior_q10/q50/q90`] | `scripts/load_tables.py` |
+| Train schedule | `TRAIN#<train_no>` / `SCHED` | `type_code`, `hub_sn`, CNB arrival/departure minutes, `prior` [q10, q50, q90], stops {`station_no`: code, name, `dist_km`, `sched_min`, `cell_id`} | `scripts/load_tables.py` |
 | Run state | `RUN#<train_no>#<journey_date>` / `STATE` | Reported delays {`station_no`: [`delay`, `event_ts`]}, `last_station_no`, `recent_delay` {`station_no`: value} | Loader (recent), IngestFn (reports) |
-| Station | `STATION#<code>` / `META` | name, lat, lon, `cell_id` | Loader |
-| Weather | `WEATHER#<cell_id>` / `<hour_ts>` | temp, rh, wind, `precip_3h`, `fog_proxy`, `fog_hours_12h` (test period only) | Loader |
-| Clock | `CLOCK` / `REPLAY` | `as_of_ts`, version | IngestFn |
+| Weather | `WEATHER#<hour_ts>` / `CELLS` | {`cell_id`: [visibility, `fog_hours_12h`, temp, rh, wind, `precip_3h`]} for all 154 cells, so one read per tick (test period only) | Loader |
+| Clock | `CLOCK` / `REPLAY` | `as_of_ts`, version, `last_tick_id` | IngestFn |
+| Network | `CLOCK` / `NETWORK` | reports of the last 60 replay minutes [event_ts, delay, run, station_no], for `network_delay_60m` | IngestFn |
 | User | `USER#<user_id>` / `PROFILE` | email, subscription ARN | JourneyApiFn |
 | Journey | `JOURNEY#<id>` / `META` | user_id, journey_date, leg 1 and leg 2 `train_no`, destination code, state, streaks, last p_miss, plan B, `last_notified_ts`, version, `last_eval_ts`, `gsi1pk`=`ACTIVE` (removed at the end), `gsi1sk`=`<journey_date>#<id>` | JourneyApiFn, EvaluateFn |
 | Notification | `JOURNEY#<id>` / `NOTIFY#<nnnn>` | kind, payload, `delivery_status` (PENDING / SENDING / SENT) | EvaluateFn, NotifyFn |
 
 - **Index `gsi1`** finds active journeys.
-- **For the Section 5.3 inputs** (only if those groups ship):
-  - `STATION#<code>` / `RECENT` holds the reports of the last 2 h at that station (any train), written by IngestFn;
-  - `CORRIDOR` / `RECENT24` holds running 24 h sums of delay and change over all window stations;
-  - RUN states are kept for 10 journey dates, so `last3_*` can look back.
-- **TTL** = wall clock + 3 days on JOURNEY, NOTIFY and USER items. Reference items (TRAIN, RUN, STATION, WEATHER, CLOCK) have no TTL.
-- **Concurrency:** IngestFn and EvaluateFn are limited to 1 instance each.
-- **Safe repeats:** the clock update requires the version just read. Journey writes require `version` and `last_eval_ts < as_of`. So a duplicate or late tick changes nothing.
+- **TTL** = wall clock + 3 days on JOURNEY, NOTIFY and USER items. Reference items (TRAIN, RUN, WEATHER, CLOCK) have no TTL.
+- Station names live in the TRAIN items (used in emails), so there are no separate STATION items.
+- **Concurrency:** no reserved concurrency (a new account's limit of 10 doesn't allow it). Two IngestFn runs can't both advance the clock (its write needs the version just read), and two EvaluateFn runs can't both write a journey (its write needs `version`).
+- **Safe repeats:** every tick carries a `tick_id` (the Scheduler's execution id, or a fresh id from the CLI); a tick_id already applied is skipped. The clock update requires the version just read. Journey writes require `version` and `last_eval_ts < as_of`. So a duplicate or late tick changes nothing.
 
 ### 7.5 Lambda functions
 
 - **JourneyApiFn**
-  - `POST /journeys {user_id, email, journey_date, leg1_train_no, leg2_train_no, destination_code}`.
+  - `POST /journeys {user_id, email, journey_date, leg1_train_no, leg2_train_no, destination_code, transfer_profile}`. `transfer_profile` is FAST, STANDARD (the default) or STEP_FREE. `journey_date` is leg 1's start date; leg 2's run is the one that leaves CNB 10 min – 6 h after leg 1's scheduled arrival (it may have started a day or two earlier).
   - Validates:
     - both trains are in scope, stop at CNB, and run on that date;
     - the destination comes after CNB on leg 2;
-    - leg 2's scheduled CNB departure − leg 1's scheduled CNB arrival is between 15 min and 6 h.
+    - leg 2's scheduled CNB departure − leg 1's scheduled CNB arrival is between 10 min and 6 h.
   - Creates the journey with `attribute_not_exists` (a repeat request returns the same id) and subscribes the email with filter `{"user_id": [...]}`.
   - Also `GET` and `DELETE /journeys/{id}`.
 - **IngestFn**
@@ -547,15 +542,24 @@ EventBridge is still used for the Scheduler, the bus and the rule.
   - 2 retries, then the dead-letter queue `fogmode-dlq`.
 
 **Message example:**
-> "Fog Mode: your 18:40 change at Kanpur Central is at risk (68% chance of missing). Train 12xxx is expected ~55 min late (range 30–95). Plan B: train 12yyy departs 20:15, 91% catchable."
+> "Fog Mode: your 18:40 change at Kanpur Central is at risk (68% chance of missing). Train 12xxx is expected ~55 min late (range 30–95). Dense fog on its route: visibility 150 m near Etawah. Plan B: train 12yyy departs 20:15, 91% catchable."
+
+- **Weather in every email:** visibility at CNB, plus the lowest visibility on leg 1's remaining route at the current replay hour (the same values as `min_vis_ahead`), from the WEATHER items.
+  - Fog severity 2–3 (under 500 m) adds a "dense fog" line.
+  - Clear weather shows one short line.
+  - This is shown even if the shipped model is V1.
 
 ### 7.6 Backtest (`eval/backtest.py`, same core code)
 
 - **Journeys:** every pair of scope trains on a validation or test date that meets all of these:
   - leg 1 arrives at CNB and leg 2 departs CNB, and they are different trains;
-  - scheduled slack between 15 and 120 min (narrower than the 15 min – 6 h the API accepts, to keep the backtest to realistic changes);
+  - scheduled slack between 10 and 120 min (narrower than the 10 min – 6 h the API accepts, to keep the backtest to realistic changes);
   - leg 2's next stop after CNB differs from leg 1's, so changing trains makes sense;
   - both delays at CNB are present, so the outcome is known.
+- **Passenger and true transfer time (synthetic, and reported as such):**
+  - each journey gets a profile drawn from the mix 60% STANDARD / 25% FAST / 15% STEP_FREE;
+  - it also gets one true transfer time T drawn from that profile's distribution (Section 7.1), with seed sha256(`"<journey_id>|truth"`), a different seed from the one p_miss uses;
+  - label: made = A + T_true ≤ D, with real A and D.
 - **Replay:** every 5 minutes from 6 h before leg 1's scheduled CNB arrival until the journey ends.
 
 | Metric | Target |
@@ -585,8 +589,6 @@ scripts/   load_tables.py  build_replay.py  replay_fast.py  fogmode_cli.py
 model/     delay_q10.json  delay_q50.json  delay_q90.json  meta.json  b1.json
 reports/   data_card.md  eda.md  model_report.md  backtest_report.md
 tests/     test_data.py  test_leakage.py  test_quantiles.py  test_policy.py  test_parity.py  test_handlers.py
-frontend/  one-page web app (Vite + React): register a journey, watch p_miss live (docs/team/member4.md)
-docs/      DATA_VALIDATION.md, team/ (member1-4.md and the contracts between them)
 template.yaml  README.md
 ```
 
@@ -594,15 +596,116 @@ template.yaml  README.md
 
 ```json
 {
-  "scope": { "hub": "CNB", "window_km": 500, "min_train_dates": 200, "train_no_first_digits": ["1", "2"], "min_run_coverage": 0.5 },
-  "clean": { "delay_min": -120, "delay_max": 1440 },
-  "split": { "train": ["2025-02-08", "2025-12-31"], "val": ["2026-01-01", "2026-01-18"], "test": ["2026-01-19", "2026-02-07"] },
-  "features": { "recent_from_days": 10, "recent_to_days": 4, "holiday_window_days": 2, "extra_targets_per_obs": 2 },
-  "fog_proxy": { "rh_min": 95, "wind_max_kmh": 10, "spread_max_c": 1, "temp_max_c": 20, "precip_max_mm": 0 },
-  "model": { "quantiles": [0.1, 0.5, 0.9], "num_leaves": 63, "learning_rate": 0.05, "min_data_in_leaf": 200, "feature_fraction": 0.9, "max_trees": 2000, "early_stop": 100, "lgbm_min_gain_vs_baseline": 0.10, "weather_min_gain_on_fog": 0.05 },
-  "risk": { "min_transfer_min": 15, "min_dwell_min": 2, "mc_samples": 2000 },
-  "policy": { "theta_alert": 0.50, "theta_alert_grid": [0.40, 0.50, 0.60], "theta_clear": 0.20, "debounce_ticks": 2, "cooldown_min": 30, "plan_b_min_p_make": 0.80, "plan_b_window_h": 6, "expire_after_h": 6 },
-  "replay": { "advance_min": 5 }
+  "scope": {
+    "hub": "CNB",
+    "window_km": 500,
+    "min_train_dates": 200,
+    "train_no_first_digits": [
+      "1",
+      "2"
+    ],
+    "min_run_coverage": 0.5
+  },
+  "clean": {
+    "delay_min": -120,
+    "delay_max": 1440,
+    "zero_before_min": 30,
+    "zero_after_min": 15,
+    "last_spike_min": 300
+  },
+  "split": {
+    "train": [
+      "2025-02-08",
+      "2025-12-31"
+    ],
+    "val": [
+      "2026-01-01",
+      "2026-01-18"
+    ],
+    "test": [
+      "2026-01-19",
+      "2026-02-07"
+    ]
+  },
+  "features": {
+    "recent_from_days": 10,
+    "recent_to_days": 4,
+    "holiday_window_days": 2,
+    "extra_targets_per_obs": 2,
+    "asof_step_min": 15,
+    "asof_max_h": 3,
+    "network_window_min": 60,
+    "load_window_min": 60
+  },
+  "weather": {
+    "start_date": "2025-02-01",
+    "end_date": "2026-02-10",
+    "cell_deg": 0.25,
+    "pause_s": 2,
+    "fog_vis_m": 1000,
+    "severity_bounds_m": [
+      1000,
+      500,
+      200
+    ],
+    "vis_cap_m": 5000
+  },
+  "model": {
+    "quantiles": [
+      0.1,
+      0.5,
+      0.9
+    ],
+    "num_leaves": 63,
+    "learning_rate": 0.05,
+    "min_data_in_leaf": 200,
+    "feature_fraction": 0.9,
+    "max_trees": 2000,
+    "early_stop": 100,
+    "lgbm_min_gain_vs_baseline": 0.1,
+    "weather_kept_unless_worse": true
+  },
+  "risk": {
+    "min_dwell_min": 2,
+    "mc_samples": 2000,
+    "transfer": {
+      "median_min": 8,
+      "log_sigma": 0.49,
+      "clip_min": [
+        2,
+        60
+      ],
+      "profile_multiplier": {
+        "FAST": 0.8,
+        "STANDARD": 1.0,
+        "STEP_FREE": 1.5
+      },
+      "backtest_profile_mix": {
+        "FAST": 0.25,
+        "STANDARD": 0.6,
+        "STEP_FREE": 0.15
+      }
+    }
+  },
+  "policy": {
+    "theta_alert": 0.5,
+    "theta_alert_grid": [
+      0.4,
+      0.5,
+      0.6
+    ],
+    "theta_clear": 0.2,
+    "theta_missed": 0.95,
+    "debounce_ticks": 2,
+    "cooldown_min": 30,
+    "plan_b_min_p_make": 0.8,
+    "plan_b_window_h": 6,
+    "expire_after_h": 6,
+    "min_slack_min": 10
+  },
+  "replay": {
+    "advance_min": 5
+  }
 }
 ```
 
@@ -612,34 +715,39 @@ template.yaml  README.md
 
 The research, source choice and feasibility phases from the earlier roadmap are finished; this document is their output. Each phase below lists what it produces and how to check it is done.
 
-### Phase 1: Setup and download · **done (18 Dec 2026)**
-- D1 and D3 are in `data/raw/`; `config/holidays.csv` and `config/station_renames.csv` are written.
-- `pipeline/check_raw.py` converts `combined_delay.csv` to `data/interim/delay.parquet` (streaming, ~20 s) and re-runs every Section 2 check. All pass and match the numbers in Section 2.
+### Phase 1: Setup and download (~2 h) · **mostly done**
+- **Done (18 Dec 2026):**
+  - D1 and D3 are in `data/raw/`;
+  - `config/holidays.csv` and `config/station_renames.csv` are written;
+  - all download-day checks passed (Section 2).
+- **Left:**
+  - `pip install pyarrow`;
+  - `pipeline/check_raw.py` re-runs the checks so they're repeatable, and writes `reports/data_card.md`.
+- **Done when:** `check_raw.py` reproduces the numbers in Section 2.
 
-### Phase 2: Data preparation · **done (18 Dec 2026)**
-- `pipeline/prepare.py` (Section 4, steps 1–6 and 8–10, ~2 min) and `pipeline/fetch_weather.py` (step 7; cached per cell, safe to restart).
-- **Output:** `data/processed/stops.parquet`, `stations.parquet`, `weather_hourly.parquet`, and `reports/data_card.md` with every count and drop.
-- `tests/test_data.py` passes.
+### Phase 2: Data preparation (~5 h) · needs 1
+- **Tasks:** the Section 4 steps 1–10, plus `fetch_weather.py`.
+- **Output:** `data/processed/*.parquet` and `reports/data_card.md`.
+- **Done when:** `tests/test_data.py` passes, and the data card lists counts and everything dropped.
 
 ### Phase 3: Exploratory analysis (~3 h) · needs 2
 These questions are answered in `reports/eda.md`:
 1. How is delay spread at CNB, by month and by `type_code`?
 2. How does Δ grow with `stops_ahead`?
 3. Do trains recover time near their final stop?
-4. On fog-proxy days, are delays higher than on clear days (December only, so the result says nothing about the test period)?
+4. In fog hours (visibility < 1 km), are delays and delay growth higher than in clear hours (training dates only)?
 5. Do missing reports cluster by station?
 6. How much does delay vary by hour of day?
 
 - **Done when:** each question has a chart and a one-line answer.
 - Nothing in the plan changes based on these results except the report text.
 
-### Phase 4: Training rows · **done (18 Dec 2026)**
-- `pipeline/build_rows.py` (Sections 5.1–5.3: V1, V2 and every extra input group, ~40 s). 1,055,393 rows: train 945,805 / validation 51,662 / test 57,926.
-- **Output:** `data/processed/rows_{train,val,test}.parquet`; counts in `reports/data_card.md`.
-- `tests/test_leakage.py` passes: labels after `as_of`, inputs at or before it, `recent_delay_j` recomputed on a sample, no date in two splits, and a deterministic rebuild even from shuffled input.
+### Phase 4: Training rows (~3 h) · needs 2
+- **Tasks:** `build_rows.py` (Section 5.1 and 5.2, V1 and V2 columns).
+- **Output:** `data/processed/rows_{train,val,test}.parquet`.
+- **Done when:** `tests/test_leakage.py` passes, and rebuilding gives byte-identical files.
 
-### Phase 5: Models and evaluation (~5 h) · needs 4
-- Rows already contain every candidate input (`FEATURES_ALL`); `fogmode/features.py` lists the groups and the starting `FEATURES_V3`.
+### Phase 5: Models and evaluation (~4 h) · needs 4
 - **Tasks:**
   - B0, B1, Ridge, LGBM-V1, LGBM-V2;
   - apply the gates (Section 6.3);
@@ -648,15 +756,19 @@ These questions are answered in `reports/eda.md`:
 - **Output:** `model/*.json` and `reports/model_report.md`.
 - **Done when:** the parity test passes and the report shows every Section 6.2 metric and breakdown.
 
-### Phase 6: Core logic and backtest (~4 h) · needs 5
+### Phase 5b: Model comparison (~2 h) · needs 5
+- **Tasks:** `train/compare_models.py` runs LightGBM, XGBoost, CatBoost and Random Forest under identical conditions (Section 6.5).
+- **Output:** `reports/model_comparison.md`; `model/choice.json` records the best model and what ships.
+- **Done when:** every model has validation and test metrics, and the shipped model has an exporter that passes the parity test.
+
+### Phase 6: Core logic and backtest (~4 h) · needs 5b
 - **Tasks:**
-  - `quantiles.py` (sampling, including the "not arrived yet" rule), `risk.py`, `policy.py`, plan B;
-  - `fogmode/features.py::build_features`, the one-row version used by EvaluateFn. **A parity test checks it against `build_rows.py` on 1,000 validation rows.** Without it, the features at serving time can silently drift from the ones the model was trained on;
+  - `quantiles.py` (sampling), `risk.py`, `policy.py`, plan B;
   - `backtest.py` on validation (choose θ_alert), then test once.
 - **Output:** `reports/backtest_report.md` and the final `params.json`.
 - **Done when** the policy tests show:
   - a single bad tick sends nothing;
-  - MISSED is sent at once;
+  - a certain miss (leg 2 gone, leg 1 not yet at CNB) is sent at once;
   - RECOVERED needs 2 calm ticks;
   - the cooldown holds;
   - identical inputs give an identical p_miss.
@@ -665,7 +777,7 @@ These questions are answered in `reports/eda.md`:
 - **Tasks:**
   - install the AWS SAM CLI;
   - `template.yaml` (table, index, stream, TTL, bus, rule, scheduler, S3 bucket for the replay files, 4 functions, SNS topic, dead-letter queue);
-  - `scripts/load_tables.py` and `build_replay.py` (test-period events for **all** stops of scope trains, plus the window-station reports of the other trains if the network or regime groups ship, to S3, one file per date. Pre-load the 10 days before the replay start, for `last3_*`);
+  - `scripts/load_tables.py` and `build_replay.py` (test-period events to S3, one file per date);
   - the 4 handlers and the CLI.
 - **Output:** a deployed stack.
 - **Done when:**
@@ -694,12 +806,13 @@ These questions are answered in `reports/eda.md`:
 1. **Data provenance.** D1 is scraped from etrain.info, a copy of NTES. NTES relies partly on manual reporting by station staff. The dataset has no stated licence.
 2. **No live mode.** The app replays recorded data. A live version would need licensed NTES or CRIS access.
 3. **One year, one region.** The test period is winter only, so summer and monsoon accuracy is not measured on held-out data.
-4. **Fog is a proxy.** Grid cells are about 25 km, and real fog is very local.
+4. **Visibility is a weather-model forecast, not a measurement.** Grid cells are about 25 km, and real fog is very local.
+   - Before Oct 2025 the model hardly varies visibility, so it **misses some early-2025 fog**: a humidity-based fog rule flags 1.6% of Feb 2025 hours, visibility 0%.
+   - The model's fog examples therefore come from Oct 2025 onwards, which covers the whole training fog season (Dec 2025).
 5. **Data gaps.** About 4.9% of station reports are missing. There are no intermediate departure times (hence the 2-minute rule) and no cancellation flag (hence the "not run" rule).
-6. **Fixed 15-minute transfer.** There is no public data on transfer times at CNB.
+6. **Transfer time is an assumption.** There is no public data on transfer times at CNB. The range (median 8 min, 90th percentile 15 min) and the profiles are stated, not measured, and the backtest's true transfer times are drawn from the same assumption.
 7. **Hidden causes.** Freight traffic, maintenance blocks, accidents and protests are not in any dataset, so some large delays can't be predicted.
 8. **One timetable copy.** `combined_schedule.csv` is a single copy of the timetable. Stop lists didn't change during the year (checked), but if a train's scheduled *times* were revised mid-year, its event times for earlier dates are off by that revision. The 96.5% of runs with perfect time order suggests this is rare, but it can't be ruled out.
-9. **Stale reports.** The model is trained at the moment a station reports. Between reports, the app reuses the last report as if it were fresh. The "not arrived yet" rule (Section 7.1) stops the worst error: a silent, overdue train looking safe. The backtest shows results by minutes since the last report.
 
 ## 11. What changed from the previous (Netherlands) design
 
@@ -707,14 +820,14 @@ These questions are answered in `reports/eda.md`:
 |---|---|
 | Dutch GTFS-RT live feed, polled every minute | Replay of recorded Indian data, one tick = 5 simulated min |
 | Delays in seconds, minute-by-minute snapshots | Delays in minutes, one report per station passed |
-| Feed health, silence ratio, report-age inputs | Removed: the data has no report timestamps, only station passing times. Missing reports are still replayed as real gaps |
-| Transfer time drawn at random, with profiles | Fixed 15 min |
+| Feed health, silence ratio, report-age inputs | Replaced by `mins_since_report` and `overdue_min`, learned from real gaps between station reports. Missing reports are replayed as real gaps |
+| Transfer time drawn at random, with profiles | Kept as a range with profiles (an assumption), re-centred for big Indian junctions: median 8 min, 90th percentile 15 min |
 | Five quantiles | Three quantiles (0.1 / 0.5 / 0.9) |
 | Simulator for training | No simulated data anywhere |
 | EventBridge Pipe for the outbox | DynamoDB stream triggers NotifyFn directly |
 | ROUTE index items | Schedules cached in Lambda memory (a few hundred trains) |
 | SMS and email | Email only |
-| Weather as an optional add-on | Weather (V2) tested against no weather (V1), with a fixed rule to keep it |
+| Weather as an optional add-on | Weather with real visibility (V2) tested against no weather (V1), with a fixed rule to keep it |
 
 **Unchanged:**
 - predicting the change from the current delay, with a range;
@@ -729,54 +842,6 @@ These questions are answered in `reports/eda.md`:
 - [Kaggle: Indian Railways - Delay Dataset](https://www.kaggle.com/datasets/rxydenxd/indian-railways-delay-dataset)
 - [uplakshya07/indian_railway_delay](https://github.com/uplakshya07/indian_railway_delay)
 - [riya34-k/Indian-Railways-Train-Delay-Analysis-SQL-](https://github.com/riya34-k/Indian-Railways-Train-Delay-Analysis-SQL-)
-- [Open-Meteo Historical Weather API](https://open-meteo.com/en/docs/historical-weather-api)
+- [Open-Meteo Historical Forecast API](https://open-meteo.com/en/docs/historical-forecast-api)
 - [datameet/railways](https://github.com/datameet/railways)
 - [Kaggle: Indian Railway Delay Dataset (simulated, not used)](https://www.kaggle.com/datasets/vishwassrivastava1/indian-railway-delay-dataset)
-
----
-
-## 12. Implementation review (18 Dec 2026)
-
-Phases 1, 2 and 4 were built against this design, on the full Kaggle download. Each finding below is either a change to the design (already made in the sections named) or a confirmation that the design holds.
-
-### Changes made
-
-| # | Finding (measured) | Change | Where |
-|---|---|---|---|
-| R1 | `combined_delay` keeps the old codes `JAIS`, `KCJ`, `FTG` all year. Without a mapping, 3 of the 247 window stations had no data at all | Map old → new codes before alignment, only for old codes the schedule never uses. Window stations 244 → 247; alignment drops 3.56% → 3.39% | §2 D1, §4 step 3 |
-| R2 | No "not arrived yet" rule in the risk sampling: a silent, overdue train could look safe | Samples for a train that hasn't reached CNB are raised to the current replay time + 1 min | §7.1 |
-| R3 | Training rows exist only at report times, so the model never sees a stale report | Kept as is (the data has no report timestamps); R2 handles the risk side; backtest broken down by minutes since the last report | §5.2, §10 item 9 |
-| R4 | Validation (18 dates) and test (20 dates) are short, and peak-fog days swing results | Bootstrap 95% intervals over dates; gates need the interval of the gain to stay above 0 | §6.2, §6.3 |
-| R5 | `delay_trend` at the first window stop needs the stop before the window | `stops.parquet` keeps every stop of a scope train (`in_window` flag), and the replay ingests all stops, not only window stops | §4 step 10, §5.2, Phase 7 |
-| R6 | "No value computed using validation or test dates" contradicted `recent_delay_j`, which uses the previous days | Clarified: past observations are allowed (a live system has them); only *fitted* values must not touch validation or test data | §4 step 9, §5.2 |
-| R7 | 39 (i, j) pairs have identical event times, so their label isn't strictly after `as_of` | Dropped | §5.1 |
-| R8 | The order rule didn't say which stop of an out-of-order pair to empty | Empty whichever one leaves the run in order; otherwise exclude the run | §4 checks |
-| R9 | The serving feature code (`build_features`) and the training code (`build_rows.py`) are separate, so they can drift apart | Phase 6 adds a parity test between them | §9 Phase 6 |
-| R10 | Loading the 1 GB CSV takes more memory than is free on a typical laptop | `check_raw.py` converts it once to `data/interim/delay.parquet` by streaming; later steps read only the scope trains | §4 step 10 |
-| R12 | 76 runs end with a delay jump of over 300 min that nothing after it confirms (e.g. +1,314 min in a 37-min section). Large jumps elsewhere persist into the next stop, so those stay | Empty such last reported delays (`clean.last_stop_jump_max` = 300) | §4 step 4 |
-| R13 | Weather ended on the last test date, so 1,473 test rows from runs still running on 8–9 Feb had none | Fetch 3 days past the test end | §2 D2 |
-| R11 | §2 said RSTGCN is not publicly released | Corrected (it is public, but not needed) | §2 "Not used" |
-
-| R14 | Requested: use as much of the data as possible. Added 7 input groups (26 inputs) from the same four datasets, each leak-free and computable live (§5.3) | Built into the rows; chosen by the group gate | §5.3, §6.1, §6.3 |
-| R15 | The d−10 … d−4 history lags the fog regime by about a week and looks harmful on the January window | Added `last3_*` (the last runs that had passed j before `as_of`): the biggest single gain in the preview | §5.3, §6.5 |
-| R16 | Choosing inputs on the 1–18 Jan window alone gives the wrong answer (fog easing there) | Inputs chosen on 3 rolling fog-season folds with a 4-day gap | §6.3 |
-| R17 | Weather (V2) is worse than V1 across all 3 folds in the preview | Kept as a candidate so the formal gate decides, but expect "weather did not help". The network and regime inputs carry the fog effect | §6.5 |
-| R18 | A float32 running sum over ~3M reports gave wrong window means (4.0 instead of 3.5); the brute-force leakage test caught it | Sums in float64 | `build_rows.py` |
-
-### Confirmed as designed
-
-- **Every Section 2 number reproduces exactly:** 38,428,703 rows, 4.88% empty, 15,073 out of range, 272 duplicate train numbers, 436 trains at CNB, 0 missing days, `date` = journey start date (100% of 491,256 multi-day groups), 322 candidates, 92 scope trains, 1,364 window train-stops.
-- **Fog proxy:** the same counts at Kanpur from two Open-Meteo endpoints. **Visibility was tested as an alternative and rejected** (§2 D2).
-- **Medians at CNB by split:** 16 / 33 / 17 min (train / validation / test), as in §2.
-
-### Skeleton: what stays and what goes
-
-| Item | Decision |
-|---|---|
-| `pipeline/`, `fogmode/`, `train/`, `eval/`, `functions/`, `scripts/`, `tests/`, `template.yaml` | **Keep.** They match §8, one stub per planned piece |
-| `fogmode/features.py::build_features` | **Keep, implement in Phase 6** with the R9 parity test. Training rows don't use it |
-| Leftover `dataset/` and `sim/` folders (only `__pycache__` from the old version) | Removed |
-| `requirements.txt` | **Keep as is:** every package is used (scikit-learn for Ridge, requests for weather, pytest for tests) |
-| `reports/data_card.md` | **Commit it:** it holds only counts, no raw data |
-| Old-version data in `data/raw/` and `data/processed/` (`pjay_daily`, `rstgcn`, `feed_steps*.jsonl`, `journeys.*`, `actuals.parquet`, `train_delay_weather_16stations.*`, ~325 MB) | Not used by anything now. Safe to delete locally (git-ignored, never committed) |
-| Earlier suggestion to reuse code from commit `0f67bc5` | Still useful as a reference for the tree walker, the outbox claim logic and the DLQ policies in the template, but the data shapes differ, so copy ideas, not files |

@@ -12,7 +12,9 @@
   "clean": {
     "delay_min": -120,
     "delay_max": 1440,
-    "last_stop_jump_max": 300
+    "zero_before_min": 30,
+    "zero_after_min": 15,
+    "last_spike_min": 300
   },
   "split": {
     "train": [
@@ -33,14 +35,23 @@
     "recent_to_days": 4,
     "holiday_window_days": 2,
     "extra_targets_per_obs": 2,
-    "network_lookback_min": 120
+    "asof_step_min": 15,
+    "asof_max_h": 3,
+    "network_window_min": 60,
+    "load_window_min": 60
   },
-  "fog_proxy": {
-    "rh_min": 95,
-    "wind_max_kmh": 10,
-    "spread_max_c": 1,
-    "temp_max_c": 20,
-    "precip_max_mm": 0
+  "weather": {
+    "start_date": "2025-02-01",
+    "end_date": "2026-02-10",
+    "cell_deg": 0.25,
+    "pause_s": 2,
+    "fog_vis_m": 1000,
+    "severity_bounds_m": [
+      1000,
+      500,
+      200
+    ],
+    "vis_cap_m": 5000
   },
   "model": {
     "quantiles": [
@@ -55,26 +66,46 @@
     "max_trees": 2000,
     "early_stop": 100,
     "lgbm_min_gain_vs_baseline": 0.1,
-    "weather_min_gain_on_fog": 0.05
+    "challenger_min_gain": 0.01,
+    "weather_kept_unless_worse": true
   },
   "risk": {
-    "min_transfer_min": 15,
     "min_dwell_min": 2,
-    "mc_samples": 2000
+    "mc_samples": 2000,
+    "transfer": {
+      "median_min": 8,
+      "log_sigma": 0.49,
+      "clip_min": [
+        2,
+        60
+      ],
+      "profile_multiplier": {
+        "FAST": 0.8,
+        "STANDARD": 1.0,
+        "STEP_FREE": 1.5
+      },
+      "backtest_profile_mix": {
+        "FAST": 0.25,
+        "STANDARD": 0.6,
+        "STEP_FREE": 0.15
+      }
+    }
   },
   "policy": {
-    "theta_alert": 0.5,
+    "theta_alert": 0.6,
     "theta_alert_grid": [
       0.4,
       0.5,
       0.6
     ],
     "theta_clear": 0.2,
+    "theta_missed": 0.95,
     "debounce_ticks": 2,
     "cooldown_min": 30,
     "plan_b_min_p_make": 0.8,
     "plan_b_window_h": 6,
-    "expire_after_h": 6
+    "expire_after_h": 6,
+    "min_slack_min": 10
   },
   "replay": {
     "advance_min": 5

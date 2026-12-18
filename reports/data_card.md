@@ -1,70 +1,84 @@
 # Data card
 
-## Raw checks (pipeline/check_raw.py)
+Written by `pipeline/check_raw.py` from `data/raw/`. Sources, licences and rules: design.md §2.
 
-Source: Kaggle 'Indian Railways - Delay Dataset' (RXYDENXD), scraped from etrain.info. No licence stated: academic use only, never committed.
+**Checks: 16 of 16 passed.**
 
-| Check | Result |
+| Check | Result | Detail |
+|---|---|---|
+| All 5 raw files present in data/raw/ | PASS |  |
+| Columns of combined_delay.csv | PASS |  |
+| Columns of combined_schedule.csv | PASS |  |
+| Columns of train_details.csv | PASS |  |
+| Columns of station_full_names.csv | PASS |  |
+| Every schedule train is in train_details (after padding) | PASS |  |
+| Schedule has no duplicate (train_no, station_no) | PASS |  |
+| Schedule times are all HH:MM with hour <= 23 | PASS |  |
+| Hub CNB exists in the schedule | PASS | 436 trains stop there |
+| Delay file train_no is always 5 digits | PASS | {5: 38428703} |
+| Delay dates cover 2025-02-08 .. 2026-02-07 | PASS | 2025-02-08 .. 2026-02-07 |
+| No duplicate (date, train_no, station_no) | PASS | 0 duplicates |
+| `date` is the journey start date | PASS | 100.00% of non-daily multi-day runs include station 1 |
+| Every station_renames old_code has coordinates | PASS |  |
+| Every in-scope station has coordinates (after renames) | PASS |  |
+| holidays.csv has 17 gazetted holidays for 2025 and for 2026 | PASS | {2025: 17, 2026: 17} |
+
+## Facts
+
+| Fact | Value |
 |---|---|
-| columns combined_delay.csv | ['date', 'station_no', 'station_name', 'delay', 'train_no'] |
-| columns combined_schedule.csv | ['station_no', 'station_name', 'distance_from_origin', 'arrival_day', 'arrival_time', 'departure_day', 'departure_time', 'train_no'] |
-| columns train_details.csv | ['train_no', 'train_name', 'type_code'] |
-| columns station_full_names.csv | ['station_name', 'station_full_name', 'station_zone', 'station_address'] |
-| delay rows | 38428703 |
-| date range | 2025-02-08 .. 2026-02-07 |
-| empty delay | 1874271 (4.88%) |
-| delay outside [-120, 1440] | 15073 (0.04%); max 525592 |
-| early arrivals (delay < 0) | 773174 |
-| station_no range | 1 .. 121 |
-| train_no lengths in combined_delay | [5] |
-| days with no data | 0 |
-| duplicate (date, train, station_no) | 0 |
-| multi-day (train, date) groups that include station_no 1 | 100.00% of 491256 |
-| schedule rows / trains | 172112 / 8673 |
-| schedule duplicate stops | 0 |
-| schedule bad time formats | 0 |
-| train_details train_no lengths | {5: 8385, 4: 605, 3: 2} |
-| train_details duplicate train_no | 272 numbers (544 rows) |
-| schedule trains missing from train_details after padding | 0 |
-| type_code counts | {'PASS-TRAINS': 4538, 'EXP-TRAINS': 2255, 'SF-TRAINS': 1382, 'PRM-TRAINS': 448, 'T18-TRAINS': 198, 'SHT-TRAINS': 64, 'GRB-TRAINS': 54, 'RAJ-TRAINS': 53} |
-| station names rows | 8963 |
-| trains stopping at CNB | 436 |
-| renames: new codes in schedule | all present |
+| train_details rows | 8992 |
+| train_details train_no shorter than 5 digits (padded) | 607 |
+| Duplicate train_no in train_details (excluded) | 272 |
+| type_code counts | {'PASS-TRAINS': np.int64(4538), 'EXP-TRAINS': np.int64(2255), 'SF-TRAINS': np.int64(1382), 'PRM-TRAINS': np.int64(448), 'T18-TRAINS': np.int64(198), 'SHT-TRAINS': np.int64(64), 'GRB-TRAINS': np.int64(54), 'RAJ-TRAINS': np.int64(53)} |
+| Schedule rows / trains | 172,112 / 8,673 |
+| station_full_names rows | 8963 |
+| Delay rows | 38,428,703 |
+| Empty delay | 1,874,271 (4.88%) |
+| Delay outside [-120, 1440] (set to empty in Phase 2) | 15,073 |
+| Early arrivals (negative delay, kept) | 773,174 |
+| Delay rows whose station_name differs from the schedule at the same station_no | 0 of 0 (0.00%) |
+| Non-daily multi-day trains used for the date check | 1,743 trains, 102,566 runs |
+| Scope trains (preview; Phase 2 recomputes) | 92 |
+| Scope stations / train-stops in the window | 247 / 1,364 |
+| stations.json stations / with coordinates | 8,990 / 8,697 |
 
-## Preparation (pipeline/prepare.py)
+## Phase 2: prepare.py
 
-| Step | Result |
+| Step | Count |
 |---|---|
-| schedule trains excluded (duplicate stop, missing or decreasing times) | 0 |
-| candidate trains (first digit, unique in train_details, stop at hub, clean schedule) | 322 |
-| delay rows for candidate trains | 1414845 |
-| delay rows with a pre-rename station code, mapped | 2503 |
-| alignment: exact / fixed by name / dropped | 64.60% / 32.02% / 3.39% |
-| duplicate (date, train, station_no) after alignment, dropped | 0 |
-| delays outside the valid range, set empty | 405 |
-| runs with event times out of order: none / 1 stop emptied / excluded | 96.71% / 2.85% / 0.44% |
-| last reported delays > 300 min above the previous stop, set empty | 148 |
-| scope trains (also >= 200 training dates) | 92 |
-| runs: total / kept (>= 50% of window stops valid) | 33054 / 32478 |
-| station coordinates: own / rename / nearest on route / none | 476 / 15 / 7 / 0 |
-| network: trains / valid rows read / reports kept at window stations | 2479 / 10481897 / 2759271 |
-| stations in window | 247 |
-| train-stops in window | 1364 |
-| train: runs / stop rows / hub delays / median hub delay (min) | 29148 / 697206 / 28981 / 16 |
-| val: runs / stop rows / hub delays / median hub delay (min) | 1573 / 37556 / 1573 / 33 |
-| test: runs / stop rows / hub delays / median hub delay (min) | 1757 / 41817 / 1757 / 17 |
-| stops with valid delay | 97.08% |
-| recent_delay filled (in window) | 96.18% |
+| candidate trains (first digit, unique in train_details, stop at hub) | 322 |
+| delay rows using a pre-rename station code (mapped to the new code) | 2,503 |
+| trains dropped: duplicate stops or schedule going backwards | 0 |
+| delay rows aligned exactly | 913,949 |
+| delay rows aligned by station name | 452,965 |
+| delay rows dropped (no unique match) | 47,931 |
+| delays outside [-120, 1440] set to empty | 405 |
+| duplicate (date, train, stop) rows dropped | 0 |
+| scope trains (>= 200 journey dates with a valid window delay before 2026) | 92 |
+| runs dropped: under 50% of window stops reported (incl. not run) | 579 |
+| runs kept | 32,584 |
+| placeholder zeros set to empty (late -> 0 -> late) | 1,056 |
+| unconfirmed last-stop spikes set to empty (> 300 min above the previous report) | 84 |
+| runs with exactly 1 out-of-order stop (that stop set to empty) | 189 |
+| runs dropped: more than 1 out-of-order stop | 15 |
+| stations by coordinate source | {'own': 232, 'renamed': 15} |
+| weather cells | 154 |
+| stops rows (run x window stop) | 484,745 |
+| stops with a valid delay | 472,441 |
+| valid stops missing weather | 0 |
+| runs per split | {'train': 29237, 'test': 1757, 'val': 1575} |
+| valid stops in fog (visibility < 1 km) per split | {'train': 4486, 'val': 2718, 'test': 1096} |
 
-## Training rows (pipeline/build_rows.py)
+## Phase 4: build_rows.py
 
-| Item | Value |
-|---|---|
-| rows | 1055393 |
-| targets dropped (same event time as i) | 39 |
-| rows missing weather | 0 |
-| train: rows / hub-target rows / runs | 945805 / 195387 / 29148 |
-| val: rows / hub-target rows / runs | 51662 / 10760 / 1573 |
-| test: rows / hub-target rows / runs | 57926 / 12037 / 1757 |
-| missing share per feature (train), where > 0 | {'delay_trend': 0.0544, 'recent_delay_j': 0.0201, 'recent_delta_ij': 0.021, 'recent_delay_i': 0.0199, 'last3_delta_ij': 0.0085, 'last3_delay_j': 0.0085, 'origin_delay': 0.023, 'delay_trend_3': 0.1513, 'j_others_delay_2h': 0.1049, 'j_others_change_2h': 0.1142, 'path_others_change_2h': 0.0284} |
-| label_delta quantiles q10/q50/q90 (train) | [-28.0, 2.0, 50.0] |
+Rows: **4,055,675**.
+
+| Split | Rows | Runs |
+|---|---|---|
+| train | 3,633,261 | 29,237 |
+| val | 202,221 | 1,575 |
+| test | 220,193 | 1,757 |
+
+Missing share per input (%): `delay_trend` 11.5, `recent_delay_j` 1.9
+

@@ -5,7 +5,7 @@ Train delay prediction and connection-risk alerts for Indian Railways, built for
 1. **Delay predictor (ML).** Given a train's latest reported delay at one station, it predicts the arrival delay at a later station, with a likely range (10th–90th percentile). It learns from one year of real recorded data (Feb 2025 – Feb 2026).
 2. **Fog Mode app (AWS).** A passenger registers a two-train journey that changes at **Kanpur Central (CNB)**. The app emails an alert when the connection is at risk, plus the next train that can still be caught. It runs on Amazon EventBridge, AWS Lambda, Amazon DynamoDB and Amazon SNS, replaying real recorded data from 19 Jan – 7 Feb 2026, a period the model never trains on.
 
-**The full implementation plan is [design.md](design.md).** Every decision, dataset, input, threshold and phase is there, along with the data checks already run. Data checks are in [docs/DATA_VALIDATION.md](docs/DATA_VALIDATION.md), and who builds what is in [docs/team/](docs/team/README.md) (member1–4 and the contracts between them).
+**The full implementation plan is [design.md](design.md).** Every decision, dataset, input, threshold and phase is there, along with the data checks already run. The team split is in [docs/team/](docs/team/README.md); [docs/DATA_VALIDATION.md](docs/DATA_VALIDATION.md) is a teammate's earlier data check (commit `59ebfb3` has their parallel pipeline).
 
 > This repo replaced an earlier version on 18 Dec 2026 (different datasets, 16 stations, GTFS-style design). That version is still in the git history at commit `0f67bc5`.
 
@@ -13,16 +13,17 @@ Train delay prediction and connection-risk alerts for Indian Railways, built for
 
 | Phase | What | Status |
 |---|---|---|
-| 1 | Setup, download, data checks | Done: `pipeline/check_raw.py` passes every check |
-| 2 | Data preparation | Done: `prepare.py`, `fetch_weather.py`; `tests/test_data.py` passes |
-| 3 | Exploratory analysis | Not started |
-| 4 | Training rows and features | Done: `build_rows.py`, 1.05M rows with 41 candidate inputs (design.md §5.3); `tests/test_leakage.py` passes. Preview: the recommended inputs beat the plain design inputs by 13% (§6.5) |
-| 5 | Models and evaluation | Not started |
-| 6 | Risk, alert policy, backtest | Not started |
+| 1 | Setup, download, data checks | Done: `reports/data_card.md` (16 checks pass) |
+| 2 | Data preparation | Done: `data/processed/stops.parquet` (25 columns, weather joined) |
+| 3 | Exploratory analysis | Done: `reports/eda.md` |
+| 4 | Training rows and features | Done: `rows_{train,val,test}.parquet`, 24 inputs |
+| 5 | Models and evaluation | Done: LightGBM-V2 ships (val MAE 36.8 vs baseline 41.9), `reports/model_report.md` |
+| 5b | Model comparison | Done: LightGBM, XGBoost, CatBoost, Random Forest; `reports/model_comparison.md` |
+| 6 | Risk, alert policy, backtest | Done: θ_alert 0.6; test: 86% of misses alerted ≥ 30 min ahead, 8% false alarms, `reports/backtest_report.md` |
 | 7 | AWS app | Not started |
 | 8 | Demo, tests, documentation | Not started |
 
-Phases 1, 2 and 4 are implemented; everything else is a stub. Each stub's first line names its phase and the design.md section it implements; unfinished functions raise `NotImplementedError("Phase N")`.
+Phase 8 files (`scripts/replay_fast.py`, `eval/pick_demo.py`) are still stubs.
 
 ## Data (not in this repo)
 
@@ -32,7 +33,7 @@ The data is about 1 GB, and the delay dataset has no stated licence, so `data/` 
 |---|---|
 | `combined_delay.csv`, `combined_schedule.csv`, `train_details.csv`, `station_full_names.csv` | Kaggle, [Indian Railways - Delay Dataset](https://www.kaggle.com/datasets/rxydenxd/indian-railways-delay-dataset) (Download button, unzip) |
 | `stations.json` | [datameet/railways stations.json](https://raw.githubusercontent.com/datameet/railways/master/stations.json) |
-| Weather | Fetched by `pipeline/fetch_weather.py` from the [Open-Meteo historical archive](https://open-meteo.com/en/docs/historical-weather-api). Nothing to download |
+| Weather (incl. visibility) | Fetched by `pipeline/fetch_weather.py` from the [Open-Meteo Historical Forecast API](https://open-meteo.com/en/docs/historical-forecast-api). Nothing to download |
 
 These are in the repo, under `config/`:
 - `holidays.csv`: the 2025 and 2026 government gazetted holidays (DoPT Annexure-I).
@@ -42,18 +43,28 @@ These are in the repo, under `config/`:
 ## Setup
 
 ```bash
-python --version                 # 3.13 planned; the pipeline also runs on 3.10+
+python --version            # 3.13
 pip install -r requirements.txt
-python pipeline/check_raw.py     # Phase 1: checks data/raw, converts the delay CSV to parquet (~20 s)
-python pipeline/prepare.py       # Phase 2: stops.parquet, stations.parquet (~2 min)
-python pipeline/fetch_weather.py # Phase 2: Open-Meteo, cached per cell (~15 min the first time)
-python pipeline/build_rows.py    # Phase 4: rows_{train,val,test}.parquet (~40 s)
-python -m pytest                 # data and leakage tests; later-phase stubs are skipped
+python pipeline/check_raw.py   # Phase 1: re-checks data/raw and writes reports/data_card.md
+pytest                       # handler tests run on a mocked AWS (moto)
 ```
 
-Every count and everything dropped is written to `reports/data_card.md`.
+## Deploy (Phase 7)
 
-The AWS SAM CLI is needed only from Phase 7.
+Needs the AWS CLI logged in (`aws login` or `aws configure`) and the SAM CLI (`pip install aws-sam-cli`).
+
+```bash
+python scripts/build_lambda.py           # build/lambda: code + exported model + params (no data/)
+sam validate --lint
+sam build
+sam deploy --guided                      # stack name: fogguard; answer Y to "JourneyApiFn Function Url has no authentication" (it uses AWS_IAM)
+python scripts/load_tables.py            # TRAIN, RUN, WEATHER, CLOCK items (about 3,000)
+python scripts/build_replay.py           # test-period reports to S3, one file per day
+python scripts/fogmode_cli.py register --user me --email you@example.com --date 2026-01-25 --leg1 <train> --leg2 <train> --dest <code>
+#   confirm the SNS subscription email, then drive the replay:
+python scripts/fogmode_cli.py tick --set-clock 2026-01-25T06:00:00+05:30
+python scripts/fogmode_cli.py tick       # +5 replay minutes; or deploy with ScheduleState=ENABLED for one tick a minute
+```
 
 ## Layout
 
@@ -64,11 +75,11 @@ pipeline/   check_raw, prepare, fetch_weather, build_rows
 train/      baselines, train_models, export
 eval/       evaluate, backtest, pick_demo
 functions/  Lambda handlers: journey_api, ingest, evaluate, notify
-scripts/    load_tables, build_replay, replay_fast, fogmode_cli
+scripts/    build_lambda, load_tables, build_replay, fogmode_cli, stack, replay_fast
 model/      exported model files (Phase 5)
 reports/    data_card, eda, model_report, backtest_report
 tests/
-template.yaml   AWS SAM (Phase 7)
+template.yaml   AWS SAM: table, bus, rule, scheduler, bucket, 4 functions, SNS topic, dead-letter queue
 ```
 
 ## Data credits

@@ -1,8 +1,121 @@
 """JourneyApiFn (Function URL, AWS_IAM): POST/GET/DELETE /journeys. design.md §7.5.
 
-Phase 7.
+POST /journeys {user_id, email, journey_date, leg1_train_no, leg2_train_no, destination_code, transfer_profile}
+journey_date is leg 1's start date. Leg 2's run is the one that leaves CNB 10 min - 6 h after leg 1's scheduled arrival.
 """
+import base64
+import datetime as dt
+import hashlib
+import json
+import os
+import re
+import time
+
+import boto3
+
+from fogmode import store
+from fogmode.policy import new_state
+
+IST = dt.timezone(dt.timedelta(hours=5, minutes=30))
+PROFILES = {"FAST", "STANDARD", "STEP_FREE"}
+TTL_S = 3 * 86400
 
 
-def handler(event, context) -> dict:
-    raise NotImplementedError("Phase 7")
+def resp(code, body):
+    return {"statusCode": code, "headers": {"content-type": "application/json"}, "body": json.dumps(body)}
+
+
+def cnb_ts(date, minutes):
+    return int(dt.datetime.combine(dt.date.fromisoformat(date), dt.time(), IST).timestamp()) + round(minutes * 60)
+
+
+def validate(table, b):
+    """Returns (journey fields, None) or (None, error message)."""
+    need = ["user_id", "email", "journey_date", "leg1_train_no", "leg2_train_no", "destination_code"]
+    if missing := [k for k in need if not str(b.get(k) or "").strip()]:
+        return None, f"missing: {', '.join(missing)}"
+    if not re.fullmatch(r"[^@\s]+@[^@\s]+\.[^@\s]+", b["email"]):
+        return None, "email is not valid"
+    profile = b.get("transfer_profile") or "STANDARD"
+    if profile not in PROFILES:
+        return None, f"transfer_profile must be one of {sorted(PROFILES)}"
+    try:
+        dt.date.fromisoformat(b["journey_date"])
+    except ValueError:
+        return None, "journey_date must be YYYY-MM-DD"
+    get = lambda key: table.get_item(Key=key).get("Item")
+    t1, t2 = (get(store.train_key(str(b[k]).zfill(5))) for k in ("leg1_train_no", "leg2_train_no"))
+    if not t1 or not t2:
+        return None, "both trains must be in scope (they must stop at Kanpur Central)"
+    t1, t2 = store.from_item(t1), store.from_item(t2)
+    if t1["train_no"] == t2["train_no"]:
+        return None, "leg 1 and leg 2 must be different trains"
+    if t1["cnb_arr_min"] is None or t2["cnb_dep_min"] is None:
+        return None, "leg 1 must arrive at Kanpur Central and leg 2 must depart from it"
+    dest = b["destination_code"].strip().upper()
+    if dest not in {s["code"] for sn, s in t2["stops"].items() if int(sn) > t2["hub_sn"]}:
+        return None, f"{dest} is not a stop after Kanpur Central on train {t2['train_no']} (within 500 km)"
+    if not get(store.run_key(t1["train_no"], b["journey_date"])):
+        return None, f"train {t1['train_no']} does not run on {b['journey_date']} in the replay data"
+    arr = cnb_ts(b["journey_date"], t1["cnb_arr_min"])
+    pol = 60 * 10, 6 * 3600  # slack between 10 min and 6 h
+    for back in range(-1, 3):
+        d2 = (dt.date.fromisoformat(b["journey_date"]) + dt.timedelta(days=-back)).isoformat()
+        if pol[0] <= cnb_ts(d2, t2["cnb_dep_min"]) - arr <= pol[1] and get(store.run_key(t2["train_no"], d2)):
+            return {"user_id": b["user_id"], "email": b["email"], "profile": profile, "dest": dest,
+                    "leg1": {"train_no": t1["train_no"], "journey_date": b["journey_date"]},
+                    "leg2": {"train_no": t2["train_no"], "journey_date": d2}}, None
+    return None, f"no run of train {t2['train_no']} leaves Kanpur Central 10 min - 6 h after train {t1['train_no']} arrives"
+
+
+def create(table, sns, b):
+    j, err = validate(table, b)
+    if err:
+        return resp(400, {"error": err})
+    raw = "|".join([j["user_id"], j["leg1"]["train_no"], j["leg1"]["journey_date"], j["leg2"]["train_no"], j["dest"]])
+    jid = hashlib.sha256(raw.encode()).hexdigest()[:16]
+    expires = int(time.time()) + TTL_S
+    user = table.get_item(Key=store.user_key(j["user_id"])).get("Item")
+    if not user or user.get("email") != j["email"]:
+        sub = sns.subscribe(TopicArn=os.environ["TOPIC"], Protocol="email", Endpoint=j["email"], ReturnSubscriptionArn=True,
+                            Attributes={"FilterPolicy": json.dumps({"user_id": [j["user_id"]]})})
+        table.put_item(Item={**store.user_key(j["user_id"]), "email": j["email"], "subscription_arn": sub["SubscriptionArn"],
+                             "expires_at": expires})
+    item = {**store.journey_key(jid), **j, **new_state(), "id": jid, "version": 0, "notify_count": 0,
+            "gsi1pk": "ACTIVE", "gsi1sk": f"{j['leg1']['journey_date']}#{jid}", "expires_at": expires}
+    try:
+        table.put_item(Item=store.to_item(item), ConditionExpression="attribute_not_exists(pk)")
+        return resp(201, {"id": jid, "leg2_journey_date": j["leg2"]["journey_date"]})
+    except table.meta.client.exceptions.ConditionalCheckFailedException:
+        return resp(200, {"id": jid, "note": "journey already registered"})
+
+
+def handler(event, context):
+    table, sns = boto3.resource("dynamodb").Table(os.environ["TABLE"]), boto3.client("sns")
+    method, path = event["requestContext"]["http"]["method"], event.get("rawPath", "/").rstrip("/")
+    body = event.get("body") or "{}"
+    if event.get("isBase64Encoded"):
+        body = base64.b64decode(body).decode()
+    if method == "POST" and path == "/journeys":
+        try:
+            return create(table, sns, json.loads(body))
+        except (json.JSONDecodeError, AttributeError):
+            return resp(400, {"error": "body must be a JSON object"})
+    m = re.fullmatch(r"/journeys/([0-9a-f]{16})", path)
+    if not m:
+        return resp(404, {"error": "not found"})
+    key = store.journey_key(m.group(1))
+    item = table.get_item(Key=key).get("Item")
+    if not item:
+        return resp(404, {"error": "no such journey"})
+    if method == "GET":
+        j = store.from_item(item)
+        return resp(200, {k: j.get(k) for k in ["id", "leg1", "leg2", "dest", "profile", "state", "end_reason",
+                                                   "last_p_miss", "plan_b", "last_eval_ts", "notify_count"]})
+    if method == "DELETE":
+        # bumping version makes an evaluation already in flight fail its condition instead of undoing the cancel
+        table.update_item(Key=key, UpdateExpression="SET #s = :e, end_reason = :r, version = version + :one REMOVE gsi1pk",
+                          ExpressionAttributeNames={"#s": "state"},
+                          ExpressionAttributeValues={":e": "ENDED", ":r": "CANCELLED", ":one": 1})
+        return resp(200, {"id": m.group(1), "state": "ENDED"})
+    return resp(405, {"error": "method not allowed"})

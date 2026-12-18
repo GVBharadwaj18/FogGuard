@@ -1,96 +1,84 @@
-"""Phase 2, step 7. Fetch hourly Open-Meteo archive data for each 0.25° weather cell (design.md §2, D2).
+"""Phase 2. Fetch hourly weather (incl. visibility) for each 0.25° weather cell (design.md §2, D2).
 
-Caches one file per cell in data/raw/weather/ and never fetches a cached cell twice, so an interrupted run
-can simply be restarted. Then writes data/processed/weather_hourly.parquet with fog_proxy, precip_3h and
-fog_hours_12h.
-
-Run after prepare.py: python pipeline/fetch_weather.py
+Source: Open-Meteo Historical Forecast API. One request per cell, cached in data/raw/weather/<cell>_<start>_<end>.parquet,
+so a re-run never fetches a cell twice. Called by prepare.py; can also run alone once stations.parquet exists:
+    python pipeline/fetch_weather.py
 """
 import json
-import sys
+import pathlib
 import time
-from pathlib import Path
 
+import numpy as np
 import pandas as pd
-import pyarrow.parquet as pq
 import requests
 
-ROOT = Path(__file__).resolve().parents[1]
+ROOT = pathlib.Path(__file__).resolve().parents[1]
 CACHE = ROOT / "data" / "raw" / "weather"
-PROCESSED = ROOT / "data" / "processed"
-URL = "https://archive-api.open-meteo.com/v1/archive"
-VARS = ["temperature_2m", "relative_humidity_2m", "dew_point_2m", "precipitation", "wind_speed_10m"]
-# A one-year hourly request costs ~26 of the free tier's 600 call-units per minute, so stay under ~20 a minute.
-PAUSE_SEC = 3.5
+URL = "https://historical-forecast-api.open-meteo.com/v1/forecast"
+VARS = ["visibility", "weather_code", "temperature_2m", "relative_humidity_2m", "dew_point_2m", "precipitation", "wind_speed_10m"]
+RENAME = {"visibility": "vis_m", "temperature_2m": "temp_c", "relative_humidity_2m": "rh_pct", "dew_point_2m": "dew_c",
+          "precipitation": "precip_mm", "wind_speed_10m": "wind_kmh"}
 
 
-def fetch_cell(cell_id: str, start: str, end: str) -> pd.DataFrame:
-    lat, lon = (float(x) for x in cell_id.split("_"))
-    params = {"latitude": lat, "longitude": lon, "start_date": start, "end_date": end,
-              "hourly": ",".join(VARS), "timezone": "Asia/Kolkata"}
-    for attempt in range(6):
-        r = requests.get(URL, params=params, timeout=60)
-        if r.status_code == 200:
-            h = r.json()["hourly"]
-            df = pd.DataFrame(h)
-            if len(df) == 0 or df[VARS].isna().all().any():
-                raise RuntimeError(f"{cell_id}: empty variable in response")
-            return df
-        if r.status_code in (429, 500, 502, 503, 504):
-            wait = 60 * (attempt + 1)
-            print(f"  {cell_id}: HTTP {r.status_code}, waiting {wait}s")
-            time.sleep(wait)
+def cell_id(lat, lon, deg):
+    """Nearest grid point, e.g. '26.50_80.25'. Vectorised over pandas Series."""
+    r = lambda x: (np.round(x / deg) * deg).round(2)
+    return r(lat).map("{:.2f}".format) + "_" + r(lon).map("{:.2f}".format)
+
+
+def fetch_cell(cell, w):
+    path = CACHE / f"{cell}_{w['start_date']}_{w['end_date']}.parquet"  # date range in the name: a new range refetches
+    if path.exists():
+        return pd.read_parquet(path)
+    lat, lon = cell.split("_")
+    q = {"latitude": lat, "longitude": lon, "start_date": w["start_date"], "end_date": w["end_date"],
+         "hourly": ",".join(VARS), "timezone": "GMT"}
+    for attempt in range(5):
+        r = requests.get(URL, params=q, timeout=120)
+        if r.status_code == 429:  # rate limited: back off and retry
+            time.sleep(60 * (attempt + 1))
             continue
-        raise RuntimeError(f"{cell_id}: HTTP {r.status_code} {r.text[:200]}")
-    raise RuntimeError(f"{cell_id}: gave up after retries")
-
-
-def derive(df: pd.DataFrame, fp: dict) -> pd.DataFrame:
-    df = df.sort_values("time").reset_index(drop=True)
-    fog = ((df["relative_humidity_2m"] >= fp["rh_min"]) & (df["wind_speed_10m"] <= fp["wind_max_kmh"])
-           & (df["temperature_2m"] - df["dew_point_2m"] <= fp["spread_max_c"])
-           & (df["precipitation"] <= fp["precip_max_mm"]) & (df["temperature_2m"] <= fp["temp_max_c"]))
-    df["fog_proxy"] = fog.astype("int8")
-    # Current hour and earlier only (design.md §5.2)
-    df["precip_3h"] = df["precipitation"].rolling(3, min_periods=1).sum()
-    df["fog_hours_12h"] = df["fog_proxy"].rolling(12, min_periods=1).sum().astype("int16")
-    # Times come back in IST without an offset; hour_ts is the UTC epoch second the IST hour starts
-    df["hour_ts"] = (pd.to_datetime(df["time"]).astype("int64") // 10**9 - 19800).astype("int64")
-    return df.drop(columns="time")
-
-
-def main() -> int:
-    p = json.loads((ROOT / "config" / "params.json").read_text(encoding="utf-8"))
-    stn = pd.read_parquet(PROCESSED / "stations.parquet")
-    cells = sorted(stn.loc[stn["in_window"], "cell_id"].dropna().unique())
-    start = p["split"]["train"][0]
-    # Runs that start on the last test date go on for up to 3 more days
-    end = (pd.Timestamp(p["split"]["test"][1]) + pd.Timedelta(days=3)).strftime("%Y-%m-%d")
-    expected = len(pd.date_range(start, end, freq="D")) * 24
+        r.raise_for_status()
+        break
+    else:
+        raise RuntimeError(f"weather fetch for {cell} kept hitting the rate limit")
+    h = r.json()["hourly"]
+    df = pd.DataFrame(h).rename(columns=RENAME)
+    df["hour_ts"] = pd.to_datetime(df.pop("time"), utc=True).astype("int64") // 10**9
+    expected = (pd.Timestamp(w["end_date"]) - pd.Timestamp(w["start_date"])).days * 24 + 24
+    if len(df) != expected:
+        raise RuntimeError(f"{cell}: got {len(df)} hours, expected {expected}")
     CACHE.mkdir(parents=True, exist_ok=True)
-    todo = [c for c in cells if not (CACHE / f"{c}.parquet").exists()
-            or pq.read_metadata(CACHE / f"{c}.parquet").num_rows != expected]  # cached for another date range
-    print(f"{len(cells)} cells, {len(todo)} to fetch")
-    for i, c in enumerate(todo, 1):
-        df = fetch_cell(c, start, end)
-        df.to_parquet(CACHE / f"{c}.parquet", index=False)
-        print(f"  [{i}/{len(todo)}] {c}: {len(df)} hours")
-        time.sleep(PAUSE_SEC)
+    df.to_parquet(path, index=False)
+    time.sleep(w["pause_s"])
+    return df
 
-    parts = []
-    for c in cells:
-        df = derive(pd.read_parquet(CACHE / f"{c}.parquet"), p["fog_proxy"])
-        df.insert(0, "cell_id", c)
-        parts.append(df)
-    w = pd.concat(parts, ignore_index=True)
-    short = w.groupby("cell_id").size().loc[lambda s: s != expected]
-    if len(short):
-        raise RuntimeError(f"cells with missing hours: {short.to_dict()}")
-    w.to_parquet(PROCESSED / "weather_hourly.parquet", index=False)
-    monthly = w.assign(m=pd.to_datetime(w["hour_ts"] + 19800, unit="s").dt.strftime("%Y-%m")).groupby("m")["fog_proxy"].mean()
-    print("fog-proxy share of cell-hours by month:", (monthly * 100).round(2).to_dict())
-    return 0
+
+def fetch_all(cells, params):
+    w = params["weather"]
+    frames = []
+    for n, cell in enumerate(sorted(cells), 1):
+        df = fetch_cell(cell, w)
+        frames.append(df.assign(cell_id=cell))
+        print(f"\r  weather cells {n}/{len(cells)}", end="", flush=True)
+    print()
+    wx = pd.concat(frames, ignore_index=True).sort_values(["cell_id", "hour_ts"])
+    b = w["severity_bounds_m"]  # [1000, 500, 200]
+    # Before Oct 2025 the forecast model reports visibility at its 24,140 m ceiling almost every hour, later it varies
+    # (median ~10-15 km). Capping at vis_cap_m stops the model learning "before vs after October" instead of fog;
+    # fog (< 1 km) and severity are unaffected by the cap.
+    wx["vis_m"] = wx.vis_m.clip(upper=w["vis_cap_m"])
+    wx["fog"] = (wx.vis_m < w["fog_vis_m"]).astype("int8")
+    wx["fog_severity"] = ((wx.vis_m < b[0]).astype(int) + (wx.vis_m < b[1]) + (wx.vis_m < b[2])).astype("int8")
+    g = wx.groupby("cell_id")
+    wx["fog_hours_12h"] = g.fog.transform(lambda s: s.rolling(12, min_periods=1).sum()).astype("int16")
+    wx["precip_3h"] = g.precip_mm.transform(lambda s: s.rolling(3, min_periods=1).sum())
+    return wx.reset_index(drop=True)
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    params = json.loads((ROOT / "config" / "params.json").read_text())
+    st = pd.read_parquet(ROOT / "data" / "processed" / "stations.parquet")
+    wx = fetch_all(set(st.cell_id), params)
+    wx.to_parquet(ROOT / "data" / "processed" / "weather_hourly.parquet", index=False)
+    print(f"weather_hourly: {len(wx):,} rows, {wx.cell_id.nunique()} cells")

@@ -6,3 +6,6 @@ venv/
 .aws-sam/
 # Raw and processed data are never committed (dataset licence not stated, ~1 GB). See README "Data".
 data/
+# Built by scripts/build_lambda.py and scripts/build_replay.py
+build/
+catboost_info/

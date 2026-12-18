@@ -1,8 +1,146 @@
-# AWS SAM template: written in Phase 7 (design.md §7.3-7.5).
-# Resources to add: DynamoDB table `fogmode` (pk/sk, gsi1, stream, TTL `expires_at`), EventBridge bus `fogmode-bus`
-# + rule `fogmode-evaluate` + Scheduler (rate 1 min), S3 bucket for replay files, Lambdas JourneyApiFn / IngestFn /
-# EvaluateFn / NotifyFn (Python 3.13), SNS topic `fogmode-alerts`, SQS dead-letter queue `fogmode-dlq`.
+# FogGuard / Fog Mode app (design.md §7.3-7.5).
+# Build and deploy: python scripts/build_lambda.py && sam build && sam deploy --guided  (stack name: fogguard)
 AWSTemplateFormatVersion: "2010-09-09"
 Transform: AWS::Serverless-2016-10-31
-Description: FogGuard (skeleton; resources added in Phase 7)
-Resources: {}
+Description: FogGuard - connection alerts at Kanpur Central from a replay of real Indian Railways reports
+
+Parameters:
+  ScheduleState:
+    Type: String
+    Default: DISABLED
+    AllowedValues: [ENABLED, DISABLED]
+    Description: The 1-minute replay tick. Off by default; scripts/replay_fast.py drives the demo without it.
+
+Globals:
+  Function:
+    Runtime: python3.13
+    CodeUri: build/lambda
+    MemorySize: 1024
+    Timeout: 60
+    Environment:
+      Variables:
+        TABLE: !Ref Table
+        BUCKET: !Ref ReplayBucket
+        BUS: !Ref Bus
+        TOPIC: !Ref Topic
+
+Resources:
+  Table:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: fogmode
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - {AttributeName: pk, AttributeType: S}
+        - {AttributeName: sk, AttributeType: S}
+        - {AttributeName: gsi1pk, AttributeType: S}
+        - {AttributeName: gsi1sk, AttributeType: S}
+      KeySchema:
+        - {AttributeName: pk, KeyType: HASH}
+        - {AttributeName: sk, KeyType: RANGE}
+      GlobalSecondaryIndexes:
+        - IndexName: gsi1
+          KeySchema:
+            - {AttributeName: gsi1pk, KeyType: HASH}
+            - {AttributeName: gsi1sk, KeyType: RANGE}
+          Projection: {ProjectionType: ALL}
+      StreamSpecification: {StreamViewType: NEW_IMAGE}
+      TimeToLiveSpecification: {AttributeName: expires_at, Enabled: true}
+
+  ReplayBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      PublicAccessBlockConfiguration:
+        {BlockPublicAcls: true, BlockPublicPolicy: true, IgnorePublicAcls: true, RestrictPublicBuckets: true}
+
+  Bus:
+    Type: AWS::Events::EventBus
+    Properties: {Name: fogmode-bus}
+
+  Topic:
+    Type: AWS::SNS::Topic
+    Properties: {TopicName: fogmode-alerts}
+
+  DeadLetterQueue:
+    Type: AWS::SQS::Queue
+    Properties: {QueueName: fogmode-dlq, MessageRetentionPeriod: 1209600}
+
+  JourneyApiFn:
+    Type: AWS::Serverless::Function
+    Properties:
+      Handler: functions.journey_api.app.handler
+      Timeout: 15
+      FunctionUrlConfig: {AuthType: AWS_IAM}
+      Policies:
+        - DynamoDBCrudPolicy: {TableName: !Ref Table}
+        - Statement:
+            - {Effect: Allow, Action: sns:Subscribe, Resource: !Ref Topic}
+
+  IngestFn:
+    Type: AWS::Serverless::Function
+    Properties:
+      Handler: functions.ingest.app.handler
+      Policies:
+        - DynamoDBCrudPolicy: {TableName: !Ref Table}
+        - S3ReadPolicy: {BucketName: !Ref ReplayBucket}
+        - EventBridgePutEventsPolicy: {EventBusName: !Ref Bus}
+      Events:
+        Tick:
+          Type: ScheduleV2
+          Properties:
+            ScheduleExpression: rate(1 minute)
+            State: !Ref ScheduleState
+            Input: '{"advance_min": 5, "tick_id": "<aws.scheduler.execution-id>"}'
+
+  EvaluateFn:
+    Type: AWS::Serverless::Function
+    Properties:
+      Handler: functions.evaluate.app.handler
+      Timeout: 120
+      MemorySize: 2048
+      Policies:
+        - DynamoDBCrudPolicy: {TableName: !Ref Table}
+      Events:
+        TickIngested:
+          Type: EventBridgeRule
+          Properties:
+            RuleName: fogmode-evaluate
+            EventBusName: !Ref Bus
+            Pattern:
+              source: [fogmode.ingest]
+              detail-type: [TickIngested]
+
+  NotifyFn:
+    Type: AWS::Serverless::Function
+    Properties:
+      Handler: functions.notify.app.handler
+      Timeout: 30
+      Policies:
+        - DynamoDBCrudPolicy: {TableName: !Ref Table}
+        - SNSPublishMessagePolicy: {TopicName: !GetAtt Topic.TopicName}
+        - SQSSendMessagePolicy: {QueueName: !GetAtt DeadLetterQueue.QueueName}
+      Events:
+        Notifications:
+          Type: DynamoDB
+          Properties:
+            Stream: !GetAtt Table.StreamArn
+            StartingPosition: LATEST
+            BatchSize: 10
+            MaximumRetryAttempts: 2
+            DestinationConfig:
+              OnFailure: {Type: SQS, Destination: !GetAtt DeadLetterQueue.Arn}
+            FilterCriteria:
+              Filters:
+                - Pattern: '{"eventName": ["INSERT"], "dynamodb": {"Keys": {"sk": {"S": [{"prefix": "NOTIFY#"}]}}}}'
+
+Outputs:
+  ApiUrl:
+    Value: !GetAtt JourneyApiFnUrl.FunctionUrl
+  ReplayBucket:
+    Value: !Ref ReplayBucket
+  IngestFnName:
+    Value: !Ref IngestFn
+  TopicArn:
+    Value: !Ref Topic
+  DeadLetterQueueUrl:
+    Value: !Ref DeadLetterQueue

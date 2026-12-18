@@ -1,6 +1,177 @@
-"""Phase 7. Lambda handlers: repeat-safe ticks, one email per NOTIFY item.
-"""
+"""Phase 7. Lambda handlers on a mocked AWS (moto): repeat-safe ticks, one email per NOTIFY item, the API's checks.
 
+A tiny hand-made network: leg 1 (12001) reports 90 min late before CNB, so the change to leg 2 (12002) is missed and
+12003 is the plan B. Real trains are covered by eval/backtest.py, which runs the same core code.
+"""
+import datetime as dt
+import json
+import os
+import types
+
+import boto3
 import pytest
 
-pytest.skip("Phase 7", allow_module_level=True)
+moto = pytest.importorskip("moto")
+os.environ.update(AWS_DEFAULT_REGION="ap-south-1", AWS_ACCESS_KEY_ID="test", AWS_SECRET_ACCESS_KEY="test",
+                  TABLE="fogmode", BUCKET="replay-test", BUS="fogmode-bus")
+
+from fogmode import store  # noqa: E402
+from functions.evaluate import app as evaluate  # noqa: E402
+from functions.ingest import app as ingest  # noqa: E402
+from functions.journey_api import app as api  # noqa: E402
+from functions.notify import app as notify  # noqa: E402
+
+IST = dt.timezone(dt.timedelta(hours=5, minutes=30))
+DATE = "2026-01-25"
+MID = int(dt.datetime(2026, 1, 25, tzinfo=IST).timestamp())
+CTX = types.SimpleNamespace(aws_request_id="req-1")
+
+
+def stop(code, dist, sched):
+    return {"code": code, "name": code, "dist_km": dist, "sched_min": sched, "cell_id": "26.50_80.25"}
+
+
+TRAINS = {
+    "12001": {"type_code": "SF-TRAINS", "last_station_no": 5, "hub_sn": 3, "cnb_arr_min": 240, "cnb_dep_min": 245,
+              "stops": {1: stop("AAA", 0, 0), 2: stop("BBB", 100, 120), 3: stop("CNB", 200, 240)}},
+    "12002": {"type_code": "SF-TRAINS", "last_station_no": 6, "hub_sn": 4, "cnb_arr_min": 265, "cnb_dep_min": 270,
+              "stops": {3: stop("XXX", 0, 200), 4: stop("CNB", 80, 265), 5: stop("ETW", 220, 370)}},
+    "12003": {"type_code": "SF-TRAINS", "last_station_no": 4, "hub_sn": 2, "cnb_arr_min": 395, "cnb_dep_min": 400,
+              "stops": {1: stop("YYY", 0, 300), 2: stop("CNB", 90, 395), 3: stop("ETW", 230, 500)}},
+}
+REPORTS = [("12001", 1, 0, 5), ("12001", 2, 90, 210), ("12002", 3, 0, 200), ("12002", 4, 0, 265),
+           ("12003", 1, 0, 300), ("12001", 3, 120, 360)]  # (train, station_no, delay, minutes after midnight)
+
+
+@pytest.fixture
+def aws():
+    with moto.mock_aws():
+        db = boto3.resource("dynamodb")
+        db.create_table(TableName="fogmode", BillingMode="PAY_PER_REQUEST",
+                        AttributeDefinitions=[{"AttributeName": a, "AttributeType": "S"} for a in ("pk", "sk", "gsi1pk", "gsi1sk")],
+                        KeySchema=[{"AttributeName": "pk", "KeyType": "HASH"}, {"AttributeName": "sk", "KeyType": "RANGE"}],
+                        GlobalSecondaryIndexes=[{"IndexName": "gsi1", "Projection": {"ProjectionType": "ALL"},
+                                                 "KeySchema": [{"AttributeName": "gsi1pk", "KeyType": "HASH"},
+                                                               {"AttributeName": "gsi1sk", "KeyType": "RANGE"}]}])
+        t = db.Table("fogmode")
+        for no, tr in TRAINS.items():
+            t.put_item(Item=store.to_item({**store.train_key(no), "train_no": no, "prior": [0, 10, 60], **tr}))
+            t.put_item(Item=store.to_item({**store.run_key(no, DATE), "train_no": no, "journey_date": DATE, "midnight_ts": MID,
+                                           "holiday_window": 0, "reports": {},
+                                           "recent_delay": {sn: 20 for sn in tr["stops"]}, "sched_load": {sn: 3 for sn in tr["stops"]}}))
+        for h in range(MID // 3600 * 3600 - 6 * 3600, MID + 12 * 3600, 3600):  # whole UTC hours, like the real data
+            t.put_item(Item=store.to_item({**store.weather_key(h), "cells": {"26.50_80.25": [300.0, 4, 9.0, 95.0, 3.0, 0.0]}}))
+        t.put_item(Item=store.to_item({**store.CLOCK, "as_of_ts": MID, "version": 0, "last_tick_id": None}))
+        s3 = boto3.client("s3")
+        s3.create_bucket(Bucket="replay-test", CreateBucketConfiguration={"LocationConstraint": "ap-south-1"})
+        lines = [json.dumps({"train_no": no, "journey_date": DATE, "station_no": sn, "delay": d, "event_ts": MID + m * 60})
+                 for no, sn, d, m in REPORTS]
+        s3.put_object(Bucket="replay-test", Key=f"replay/{DATE}.jsonl", Body="\n".join(lines))
+        boto3.client("events").create_event_bus(Name="fogmode-bus")
+        os.environ["TOPIC"] = boto3.client("sns").create_topic(Name="fogmode-alerts")["TopicArn"]
+        ingest._files.clear()
+        evaluate._trains.clear()
+        yield t
+
+
+def post(body):
+    ev = {"requestContext": {"http": {"method": "POST"}}, "rawPath": "/journeys", "body": json.dumps(body)}
+    return api.handler(ev, CTX)
+
+
+BODY = {"user_id": "u1", "email": "a@example.com", "journey_date": DATE, "leg1_train_no": "12001",
+        "leg2_train_no": "12002", "destination_code": "ETW"}
+
+
+def notes(t, jid):
+    items = t.query(KeyConditionExpression="pk = :p AND begins_with(sk, :n)",
+                    ExpressionAttributeValues={":p": f"JOURNEY#{jid}", ":n": "NOTIFY#"})["Items"]
+    return [store.from_item(i) for i in items]
+
+
+def tick(t, n=1, tick_id=None):
+    out = None
+    for _ in range(n):
+        out = ingest.handler({"advance_min": 5, "tick_id": tick_id or os.urandom(8).hex()}, CTX)
+        evaluate.handler({"detail": {"as_of_ts": out["as_of_ts"]}}, CTX)
+    return out
+
+
+def test_api_validates_and_repeats(aws):
+    r = post(BODY)
+    assert r["statusCode"] == 201
+    jid = json.loads(r["body"])["id"]
+    again = post(BODY)
+    assert again["statusCode"] == 200 and json.loads(again["body"])["id"] == jid
+    assert post({**BODY, "destination_code": "AAA"})["statusCode"] == 400  # not after CNB on leg 2
+    assert post({**BODY, "leg2_train_no": "12001"})["statusCode"] == 400
+    assert post({**BODY, "journey_date": "2026-01-26"})["statusCode"] == 400  # no run that day
+    assert post({**BODY, "email": "nope"})["statusCode"] == 400
+    get = api.handler({"requestContext": {"http": {"method": "GET"}}, "rawPath": f"/journeys/{jid}"}, CTX)
+    assert json.loads(get["body"])["state"] == "OK"
+    api.handler({"requestContext": {"http": {"method": "DELETE"}}, "rawPath": f"/journeys/{jid}"}, CTX)
+    assert "gsi1pk" not in aws.get_item(Key=store.journey_key(jid))["Item"]
+
+
+def test_same_tick_twice_changes_nothing(aws):
+    jid = json.loads(post(BODY)["body"])["id"]
+    out = tick(aws, tick_id="t-1")
+    j1, run1 = aws.get_item(Key=store.journey_key(jid))["Item"], aws.get_item(Key=store.run_key("12001", DATE))["Item"]
+    assert ingest.handler({"advance_min": 5, "tick_id": "t-1"}, CTX)["skipped"]
+    assert evaluate.handler({"detail": {"as_of_ts": out["as_of_ts"]}}, CTX)["skipped"] == 1
+    assert aws.get_item(Key=store.CLOCK)["Item"]["as_of_ts"] == out["as_of_ts"]
+    assert aws.get_item(Key=store.journey_key(jid))["Item"] == j1
+    assert aws.get_item(Key=store.run_key("12001", DATE))["Item"] == run1
+
+
+def test_missed_connection_end_to_end(aws):
+    jid = json.loads(post(BODY)["body"])["id"]
+    tick(aws, n=12 * 6)  # 6 replay hours
+    j = store.from_item(aws.get_item(Key=store.journey_key(jid))["Item"])
+    assert j["state"] == "ENDED" and j["end_reason"] == "MISSED" and "gsi1pk" not in j
+    ns = notes(aws, jid)
+    assert ns[-1]["kind"] == "MISSED" and [n["kind"] for n in ns].count("MISSED") == 1
+    assert "Plan B: train 12003 departs 06:40" in ns[-1]["message"]
+    assert "Dense fog" in ns[-1]["message"]  # 300 m visibility in the fixture
+
+
+def stream_record(note):
+    return {"Records": [{"eventName": "INSERT", "dynamodb": {"Keys": {"pk": {"S": note["pk"]}, "sk": {"S": note["sk"]}}}}]}
+
+
+def test_one_notify_item_one_email(aws, monkeypatch):
+    jid = json.loads(post(BODY)["body"])["id"]
+    tick(aws, n=12 * 6)
+    note = notes(aws, jid)[-1]
+    sent = []
+    real = boto3.client
+
+    def client(name, **kw):
+        c = real(name, **kw)
+        if name == "sns":
+            c.publish = lambda **a: sent.append(a) or {"MessageId": "m"}
+        return c
+    monkeypatch.setattr(notify.boto3, "client", client)
+    assert notify.handler(stream_record(note), CTX)["sent"] == 1
+    assert notify.handler(stream_record(note), CTX)["sent"] == 0  # the stream delivered it twice
+    assert len(sent) == 1 and sent[0]["MessageAttributes"]["user_id"]["StringValue"] == "u1"
+    assert notes(aws, jid)[-1]["delivery_status"] == "SENT"
+
+
+def test_publish_failure_returns_item_to_pending(aws, monkeypatch):
+    jid = json.loads(post(BODY)["body"])["id"]
+    tick(aws, n=12 * 6)
+    note = notes(aws, jid)[-1]
+    real = boto3.client
+
+    def client(name, **kw):
+        c = real(name, **kw)
+        if name == "sns":
+            def boom(**a):
+                raise RuntimeError("AccessDenied: sns:Publish")
+            c.publish = boom
+        return c
+    monkeypatch.setattr(notify.boto3, "client", client)
+    with pytest.raises(RuntimeError):
+        notify.handler(stream_record(note), CTX)
+    assert notes(aws, jid)[-1]["delivery_status"] == "PENDING"  # so the stream's retry (then the DLQ) can resend it

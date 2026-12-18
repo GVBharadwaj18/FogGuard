@@ -7,3 +7,7 @@ lightgbm
 requests
 matplotlib
 pytest
+xgboost
+catboost
+boto3
+moto[dynamodb,s3,sns,events]
