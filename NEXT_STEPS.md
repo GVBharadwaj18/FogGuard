@@ -1,0 +1,577 @@
+# Next steps: frontend, hosting, demo, final docs
+
+This file is the work plan for the last part of the project. Follow it top to bottom.
+
+- Where this file and an older doc disagree, **this file wins** (see §9).
+- [design.md](design.md) is still the source of truth for how the system works.
+- Contract C3 in [docs/team/README.md](docs/team/README.md) is still the source of truth for the API.
+
+---
+
+## 1. Where the project is (19 Dec 2026)
+
+| Part | State |
+|---|---|
+| Data, model, risk, alert policy, backtest (Phases 1–6) | Done. Results are in `reports/` |
+| AWS backend (Phase 7) | **Deployed.** Stack `fogguard`, account 126326958138, region `ap-south-1`. All 4 Lambdas, DynamoDB, SNS, SQS, EventBridge, Cognito identity pool and 4 alarms are working |
+| Demo driver | Done. `eval/pick_demo.py` and `scripts/replay_fast.py --assert` pass scenarios S1, S2 and S3 on the deployed stack |
+| API for the browser | Done and checked. Cognito guest credentials, SigV4 signing, the `x-fogguard-owner` key, CORS for `http://localhost:5173`. One guest can't see another guest's journeys |
+| Tests | `pytest`: 54 pass |
+| **Frontend** | **Not started.** No `frontend/` folder exists yet |
+| **Frontend hosting** (S3 + CloudFront) | **Not started.** Nothing for it in `template.yaml` yet |
+| Final README (results, limitations) | Not started |
+
+**What's left:**
+1. Build the web app.
+2. Host it on AWS.
+3. Rehearse the demo.
+4. Finish the README.
+
+---
+
+## 2. Rules so nothing conflicts
+
+1. **Work on a branch**, for example `frontend`, and merge through a pull request. `python -m pytest` must still pass.
+2. **Files you create or change:**
+   - everything under `frontend/` (new);
+   - `template.yaml`, only the additions in §6;
+   - `.gitignore`: 3 new lines (§3);
+   - `README.md`, in §8.
+3. **Don't change** these:
+   - `functions/`, `fogmode/`, `scripts/`, `config/params.json`;
+   - the API's request and response shape.
+   If the frontend needs an API change, ask the backend owner first. That change must also update contract C3 in the same pull request.
+4. **AWS only.** Everything that runs must be an AWS service. That rules out:
+   - Netlify, Vercel, Firebase, Supabase;
+   - Google Fonts, CDNs for scripts;
+   - analytics, map tiles.
+
+   Open-source npm libraries are fine, because they are bundled into the static files.
+5. **Never commit** any of these:
+   - `data/`;
+   - AWS keys;
+   - `frontend/.env.local`;
+   - real email addresses.
+6. **Don't run `scripts/load_tables.py` again.** It resets the replay clock and every RUN item, which breaks a demo someone else is running.
+7. **The replay clock is shared** (one CLOCK item for everyone). Only one person drives it at a time (§7). When someone runs `replay_fast.py` or `fogmode_cli.py tick --set-clock`, it moves the clock for all journeys, including yours.
+
+---
+
+## 3. Setup (once)
+
+**What you need:**
+- Python 3.13 and the data. Follow README "Data" and "Setup"; `data/processed/stops.parquet` must exist.
+- **Node.js 20 LTS or newer**: run `node -v` to check.
+- The AWS CLI, logged in to the project account with `aws login --profile fogguard`.
+
+**On Windows**, run this line in every new PowerShell terminal before any AWS, SAM or Python AWS command. It's the README "Deploy" workaround for Windows blocking the `awscrt` DLL:
+```powershell
+$c = aws configure export-credentials --profile fogguard --format process | ConvertFrom-Json; $env:AWS_ACCESS_KEY_ID=$c.AccessKeyId; $env:AWS_SECRET_ACCESS_KEY=$c.SecretAccessKey; $env:AWS_SESSION_TOKEN=$c.SessionToken; $env:AWS_DEFAULT_REGION="ap-south-1"
+```
+The keys last about 1 hour. Run the line again when you see "ExpiredToken".
+
+**Get the stack outputs** (you need `ApiUrl` and `IdentityPoolId`):
+```powershell
+aws cloudformation describe-stacks --stack-name fogguard --query "Stacks[0].Outputs" --output table
+```
+
+**Add these lines to `.gitignore`:**
+```
+frontend/node_modules/
+frontend/dist/
+frontend/.env*.local
+```
+
+---
+
+## 4. Build the app (Steps 1–6)
+
+**Fixed choices**, so nobody has to decide them again:
+
+| Topic | Choice |
+|---|---|
+| Framework | **Vite + React, plain JavaScript** (no TypeScript) |
+| Routing | Hash routing, with no router library: `#/` is the register form, `#/journey/<id>` is a status page. Hash routes need no server rewrite rules on CloudFront |
+| Chart | Hand-written inline `<svg>` polyline (about 30 lines). **No chart library** |
+| Styling | One plain CSS file. No UI kit, no web fonts (use the system font stack) |
+| Runtime dependencies (only these) | `react`, `react-dom`, `@aws-sdk/credential-providers`, `@smithy/signature-v4`, `@smithy/protocol-http`, `@aws-crypto/sha256-js` |
+| Config | Vite environment variables in `frontend/.env.local` (git-ignored) |
+
+**Target layout:**
+```
+frontend/
+  index.html
+  package.json
+  vite.config.js
+  .env.local                 (not committed)
+  public/trains.json         (made by Step 2; committed)
+  mock/S1.json S2.json S3.json new.json   (Step 3; committed)
+  scripts/export_trains.py
+  src/main.jsx  App.jsx  api.js  time.js  Register.jsx  Status.jsx  Chart.jsx  styles.css
+```
+
+### Step 1: create the project
+
+```powershell
+cd frontend   # create the folder first
+npm create vite@latest . -- --template react
+npm install @aws-sdk/credential-providers @smithy/signature-v4 @smithy/protocol-http @aws-crypto/sha256-js
+```
+
+1. Delete the Vite demo content: the logo assets and the counter.
+2. Set the dev port in `vite.config.js`, because the backend's CORS allows only `http://localhost:5173`:
+```js
+import { defineConfig } from "vite";
+import react from "@vitejs/plugin-react";
+export default defineConfig({ plugins: [react()], server: { port: 5173, strictPort: true } });
+```
+3. Create `frontend/.env.local`:
+```
+VITE_MOCK=1
+VITE_API_URL=<ApiUrl from the stack outputs>
+VITE_IDENTITY_POOL_ID=<IdentityPoolId from the stack outputs>
+VITE_REGION=ap-south-1
+```
+
+**Done when:** `npm run dev` opens an empty page on http://localhost:5173.
+
+### Step 2: `public/trains.json` (the data for the form's dropdowns)
+
+Older docs mention `routes.parquet`. **That file doesn't exist.** Build the list the same way the backend loads its trains: from `eval.backtest.World`, as `scripts/load_tables.py` does. Then the dropdowns and the API agree.
+
+`frontend/scripts/export_trains.py`:
+```python
+"""Writes frontend/public/trains.json for the register form: scope trains, CNB times, stops after CNB, run dates.
+Codes, names and timetable only: no delay data (the dataset has no licence). Run from the repo root."""
+import json, pathlib, sys
+import pandas as pd
+
+ROOT = pathlib.Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT))
+from eval.backtest import World  # noqa: E402
+
+params = json.loads((ROOT / "config" / "params.json").read_text())
+world = World(params)
+first, last = params["split"]["test"]
+lead_in = (pd.Timestamp(first) - pd.Timedelta(days=3)).date().isoformat()  # leg 2 may have started up to 2 days earlier
+stations = pd.read_parquet(ROOT / "data" / "processed" / "stations.parquet").set_index("station_code").name.to_dict()
+td = pd.read_csv(ROOT / "data" / "raw" / "train_details.csv", dtype={"train_no": str}, usecols=["train_no", "train_name"])
+names = td.assign(train_no=td.train_no.str.zfill(5)).drop_duplicates("train_no").set_index("train_no").train_name.to_dict()
+num = lambda v: None if pd.isna(v) else float(v)
+trains = [{"train_no": tr, "name": names.get(tr) or tr, "type_code": t["type_code"],
+           "cnb_arr_min": num(t["cnb_arr_min"]), "cnb_dep_min": num(t["cnb_dep_min"]),
+           "after_cnb": [{"code": s["code"], "name": stations.get(s["code"], s["code"])}
+                         for sn, s in sorted(t["stops"].items()) if sn > t["hub_sn"]],
+           "run_dates": sorted(d for (x, d) in world.runs if x == tr and lead_in <= d <= last)}
+          for tr, t in sorted(world.trains.items())]
+out = {"replay": {"first": first, "last": last}, "theta_alert": params["policy"]["theta_alert"],
+       "min_slack_min": params["policy"]["min_slack_min"], "max_slack_min": params["policy"]["plan_b_window_h"] * 60,
+       "trains": trains}
+assert len(trains) == 92 and all(t["run_dates"] for t in trains)
+(ROOT / "frontend" / "public" / "trains.json").write_text(json.dumps(out, separators=(",", ":")))
+print(f"{len(trains)} trains written")
+```
+Run it from the repo root: `python frontend/scripts/export_trains.py`. It prints `92 trains written`.
+
+**What the fields mean:**
+- `cnb_arr_min` and `cnb_dep_min` are **minutes after midnight IST of that train's journey date**. They can be above 1440 when the train reaches CNB the day after it starts.
+- `null` means the train doesn't arrive at CNB, or doesn't depart from it.
+
+**Done when:** the file exists and is under about 200 KB. Commit it.
+
+### Step 3: mock data (build the whole UI before touching AWS)
+
+Make **real** responses into mocks, so the mocks can't drift from contract C3:
+1. Drive the replay (§7 tells you how to drive the shared clock safely):
+   ```
+   python scripts/replay_fast.py --email <a confirmed test address> --assert
+   ```
+   It prints each scenario's journey id.
+2. Save each journey as a mock:
+   ```
+   python scripts/fogmode_cli.py status <id> > frontend/mock/S1.json
+   ```
+   Do the same for S2 and S3.
+3. Write `frontend/mock/new.json` by hand: a copy of S1 with these changes:
+   - `"state": "OK"`, `"end_reason": null`, `"as_of": null`;
+   - `"p_miss": null`, `"p_miss_history": []`, `"notifications": []`;
+   - both `delay_min` set to `null`;
+   - `"email": "pending"`.
+
+   That is what a journey looks like before its first evaluation.
+
+The mocks contain no email address: the API returns only the subscription status.
+
+**Done when:** the 4 JSON files exist and parse.
+
+### Step 4: `src/api.js` and `src/time.js` (signing, owner key, mock mode)
+
+This is the part that is easiest to get wrong. Use this code as it is:
+
+```js
+// src/api.js
+import { fromCognitoIdentityPool } from "@aws-sdk/credential-providers";
+import { SignatureV4 } from "@smithy/signature-v4";
+import { HttpRequest } from "@smithy/protocol-http";
+import { Sha256 } from "@aws-crypto/sha256-js";
+
+const env = import.meta.env;
+export const MOCK = env.VITE_MOCK === "1";
+const signer = MOCK ? null : new SignatureV4({
+  service: "lambda", region: env.VITE_REGION, sha256: Sha256,
+  credentials: fromCognitoIdentityPool({ identityPoolId: env.VITE_IDENTITY_POOL_ID, clientConfig: { region: env.VITE_REGION } }),
+});
+
+// One random key per browser (contract C3): 24 random bytes = 32 base64url characters. Losing it loses access to its journeys.
+export function ownerKey() {
+  let k = localStorage.getItem("fogguard.owner");
+  if (!k) {
+    const b = crypto.getRandomValues(new Uint8Array(24));
+    k = btoa(String.fromCharCode(...b)).replace(/\+/g, "-").replace(/\//g, "_");
+    localStorage.setItem("fogguard.owner", k);
+  }
+  return k;
+}
+
+export async function api(method, path, body) {
+  if (MOCK) return mock(method, path);
+  const url = new URL(path, env.VITE_API_URL);
+  const req = new HttpRequest({
+    method, protocol: "https:", hostname: url.hostname, path: url.pathname,
+    headers: { host: url.hostname, "content-type": "application/json", "x-fogguard-owner": ownerKey() },
+    body: body === undefined ? undefined : JSON.stringify(body),
+  });
+  const { headers } = await signer.sign(req);
+  delete headers.host; // the browser sets Host itself (it is signed, and matches)
+  const r = await fetch(url, { method, headers, body: req.body });
+  const data = r.status === 204 ? null : await r.json().catch(() => null);
+  if (!r.ok) throw Object.assign(new Error(data?.error || `Request failed (${r.status})`), { status: r.status });
+  return data;
+}
+
+const mocks = import.meta.glob("../mock/*.json", { eager: true, import: "default" });
+async function mock(method, path) {
+  if (method === "POST") return { journey_id: "S3", leg2_journey_date: "2026-01-19", email: "pending" };
+  if (method === "DELETE") return null;
+  const id = path.split("/").pop();
+  const m = mocks[`../mock/${id}.json`];
+  if (!m) throw Object.assign(new Error("no such journey"), { status: 404 });
+  return m;
+}
+```
+
+Journey ids are kept in `localStorage` too, under the key `fogguard.journeys`, as a JSON array of `{id, leg1, leg2, journey_date}`. The register page lists them under "Your journeys".
+
+```js
+// src/time.js: the API sends "2026-01-19T18:15:00+05:30". Never pass it through new Date() for display,
+// or the browser shows it in the viewer's timezone. Cut the string instead.
+export const hhmm = (iso) => (iso ? `${iso.slice(11, 16)} IST` : "–");
+export const day = (iso) => (iso ? new Date(iso.slice(0, 10) + "T00:00:00Z").toLocaleDateString("en-IN", { day: "numeric", month: "short", timeZone: "UTC" }) : "–");
+```
+
+**Done when:** in mock mode, `#/journey/S1`, `#/journey/S2`, `#/journey/S3` and `#/journey/new` each load their JSON.
+
+### Step 5: the register form (`#/`)
+
+**Fields, in this order.** Each dropdown is filtered by the choices above it:
+
+| Field | Options | Rule (same as the API's check) |
+|---|---|---|
+| Date | A date input, limited to `replay.first` … `replay.last` (19 Jan – 7 Feb 2026) | — |
+| Leg 1 train (arrives at Kanpur) | Trains with `cnb_arr_min != null` and the date in `run_dates` | Show "12180 – NAME, arr 10:45" |
+| Leg 2 train (departs Kanpur) | Trains other than leg 1, with `cnb_dep_min != null`, for which some offset `k` in [+1, 0, −1, −2] days works (see below) | Show "14110 – NAME, dep 11:05 · change time 20 min" |
+| Destination | Leg 2's `after_cnb` | Show "BZM – station name" |
+| Transfer profile | FAST / STANDARD / STEP_FREE, default STANDARD | Label: "How fast can you change platforms?" |
+| Email | `type="email"`, required | — |
+
+For leg 2, an offset `k` works when:
+- the date `d2 = date + k` is in `run_dates`; and
+- `slack = k·1440 + cnb_dep_min − leg1.cnb_arr_min` is between `min_slack_min` (10) and `max_slack_min` (360).
+
+Pick the first `k` that works, in the order `+1, 0, −1, −2`, as the API does. Show the slack ("change time") next to the train.
+
+**Submitting:**
+1. Send `POST /journeys` with the body from contract C3.
+2. Save `journey_id` in `fogguard.journeys`, then go to `#/journey/<id>`.
+3. The response may be one of these:
+   - **201 or 200:** if `email == "pending"`, show this box on the status page: *"Check your inbox for an email from AWS Notifications titled 'Subscription Confirmation' and click the link, or no alerts will reach you."*
+   - **400:** show `error` next to the form; don't clear the form. A common one is *"train X has already left Kanpur Central at the replay time (…)"*: the shared clock is past this journey. Show the message as it is; it includes the replay time.
+   - **429:** *"Too many new email addresses today. Use an address that is already confirmed, or try tomorrow."*
+   - **401 or network error:** *"Could not reach the service. Try again."* Keep the form filled in.
+
+**Done when:** an invalid combination can't be chosen, and the API's 400 messages appear next to the form.
+
+### Step 6: the status page (`#/journey/<id>`)
+
+Show these from the GET response (field names are as in contract C3):
+
+1. **State badge**, as text **and** colour, never colour alone:
+   - **OK**: green.
+   - **AT RISK**: amber.
+   - **ENDED** depends on `end_reason`:
+     - CONNECTED: green.
+     - MISSED: red.
+     - EXPIRED or CANCELLED: grey.
+2. **Chance of missing the connection:** `p_miss` as a big percentage, rounded. If it is `null`, show "Waiting for the first check".
+3. **Chart** (`Chart.jsx`, inline SVG):
+   - plot `p_miss_history` (x = `as_of`, y = 0–100%);
+   - draw a dashed line at **`theta_alert` from trains.json (0.6)**;
+   - add the text summary under it, as in *"68% chance of missing, up from 41% an hour ago"*. Compare with the entry 12 ticks earlier, or the first entry.
+4. **The two trains:** number, name, scheduled time at CNB (`hhmm(sched_cnb)`; arrival for leg 1, departure for leg 2), and the delay at CNB:
+   - if `reported_at_cnb` is true: "Actually 45 min late";
+   - else: "About 73 min late (likely 62–94)", using q50 (q10–q90) rounded;
+   - if `delay_min` is null: "No estimate yet".
+5. **Plan B card:** `plan_b.train_no`, `name`, `hhmm(sched_cnb_dep)`, and "`p_make` chance to catch". If `plan_b` is `null`: "No reliable later train within 6 hours".
+6. **Emails sent:** the `notifications` list, showing kind, `hhmm(created_at)` and status.
+7. **"As of"** replay time: `day(as_of) hhmm(as_of)`, with a note: "Replay of recorded data, not live".
+8. **Email status:**
+   - `pending`: the confirmation reminder from Step 5;
+   - `unsubscribed`: "This address unsubscribed; register again to subscribe it again."
+9. **Cancel button:** `DELETE` with a confirmation dialog, then reload the page.
+
+**Polling:**
+- GET every **10 s** while `state != "ENDED"`; stop when it has ended.
+- On an error, **keep the last good data on screen** and show a small "Last updated hh:mm, retrying…" line. Never show a blank page.
+- A 404 shows "Journey not found (it may belong to another browser)" and removes the id from `fogguard.journeys`.
+
+**Accessibility:**
+- every input has a `<label>`;
+- everything works with the keyboard (Tab, Enter);
+- badges carry text;
+- the chart has `role="img"` with the summary as `aria-label`;
+- colour contrast is at least 4.5:1.
+
+**Done when** each mock renders correctly:
+- `#/journey/S1` shows ENDED · CONNECTED, with no emails.
+- `S2` shows AT_RISK then RECOVERED.
+- `S3` shows MISSED, with plan B 12424.
+- `new` shows the waiting state.
+
+---
+
+## 5. Switch to the real API (Step 7)
+
+1. Set `VITE_MOCK=0` in `.env.local` and restart `npm run dev`.
+2. Set the clock before a journey you want to test, for example S3's start (§7):
+   ```
+   python scripts/fogmode_cli.py tick --set-clock 2026-01-19T12:15:00+05:30
+   ```
+3. Register S3 in the browser:
+   - date 2026-01-19;
+   - leg 1 14117;
+   - leg 2 12368;
+   - destination DDU;
+   - STANDARD;
+   - a test email you can open.
+4. Run a few ticks (§7) and watch the page update.
+
+**Checks:**
+- **The same journey in another browser profile** (another owner key) returns 404.
+- **401 → `x-fogguard-owner` is missing, or doesn't match `[A-Za-z0-9_-]{32,128}`.**
+- **A CORS error** in the console means the page isn't on exactly `http://localhost:5173`.
+- **403 → the request wasn't signed for service `lambda` and region `ap-south-1`.**
+
+**Done when:** register → status → updates → cancel all work against the deployed stack.
+
+---
+
+## 6. Host it on AWS: S3 + CloudFront (Step 8)
+
+### 6a. Add to `template.yaml`
+
+Add the resources under `Resources:` and the outputs under `Outputs:`. Don't change anything else.
+
+```yaml
+  # Frontend (NEXT_STEPS.md §6): a private bucket, served only through CloudFront (Origin Access Control), HTTPS only
+  FrontendBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      PublicAccessBlockConfiguration: {BlockPublicAcls: true, BlockPublicPolicy: true, IgnorePublicAcls: true, RestrictPublicBuckets: true}
+      BucketEncryption:
+        ServerSideEncryptionConfiguration: [{ServerSideEncryptionByDefault: {SSEAlgorithm: AES256}}]
+
+  FrontendOAC:
+    Type: AWS::CloudFront::OriginAccessControl
+    Properties:
+      OriginAccessControlConfig:
+        Name: !Sub "${AWS::StackName}-frontend"
+        OriginAccessControlOriginType: s3
+        SigningBehavior: always
+        SigningProtocol: sigv4
+
+  FrontendCdn:
+    Type: AWS::CloudFront::Distribution
+    Properties:
+      DistributionConfig:
+        Enabled: true
+        DefaultRootObject: index.html
+        PriceClass: PriceClass_200            # includes India
+        HttpVersion: http2
+        Origins:
+          - Id: site
+            DomainName: !GetAtt FrontendBucket.RegionalDomainName
+            OriginAccessControlId: !GetAtt FrontendOAC.Id
+            S3OriginConfig: {OriginAccessIdentity: ""}
+        DefaultCacheBehavior:
+          TargetOriginId: site
+          ViewerProtocolPolicy: redirect-to-https
+          CachePolicyId: 658327ea-f89d-4fab-a63d-7e88639e58f6   # AWS managed policy "CachingOptimized"
+          Compress: true
+
+  FrontendBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket: !Ref FrontendBucket
+      PolicyDocument:
+        Statement:
+          - Effect: Allow
+            Principal: {Service: cloudfront.amazonaws.com}
+            Action: s3:GetObject
+            Resource: !Sub "${FrontendBucket.Arn}/*"
+            Condition: {StringEquals: {"AWS:SourceArn": !Sub "arn:aws:cloudfront::${AWS::AccountId}:distribution/${FrontendCdn}"}}
+          - Effect: Deny
+            Principal: "*"
+            Action: "s3:*"
+            Resource: [!GetAtt FrontendBucket.Arn, !Sub "${FrontendBucket.Arn}/*"]
+            Condition: {Bool: {"aws:SecureTransport": "false"}}
+```
+
+Outputs:
+```yaml
+  FrontendBucketName:
+    Value: !Ref FrontendBucket
+  FrontendDistributionId:
+    Value: !Ref FrontendCdn
+  FrontendUrl:
+    Value: !Sub "https://${FrontendCdn.DomainName}"
+```
+
+### 6b. Let CORS accept both origins
+
+Today `AllowedOrigin` takes one origin. Change it so local development keeps working after hosting:
+
+```yaml
+  AllowedOrigin:
+    Type: CommaDelimitedList
+    Default: http://localhost:5173
+    Description: The frontend's origins (CORS), comma-separated. Vite dev server + the CloudFront FrontendUrl.
+```
+Then in `JourneyApiFn` → `Cors`, change `AllowOrigins: [!Ref AllowedOrigin]` to `AllowOrigins: !Ref AllowedOrigin`.
+
+### 6c. Deploy (two rounds, because the CloudFront URL is only known after the first)
+
+```powershell
+# credentials line from §3 first
+$env:SAM_CLI_TELEMETRY=0; python scripts/build_lambda.py; sam validate --lint; sam build; sam deploy --stack-name fogguard --resolve-s3 --capabilities CAPABILITY_IAM --region ap-south-1 --no-confirm-changeset --no-fail-on-empty-changeset
+```
+
+1. **Round 1** creates the bucket and the distribution. CloudFront takes about 5–10 minutes. Read `FrontendUrl` from the stack outputs; it looks like `https://d1234abcd.cloudfront.net`.
+2. **Round 2:** set the parameter's `Default` in `template.yaml` to `http://localhost:5173,https://d1234abcd.cloudfront.net`, then run the same commands again.
+   - Put the URL in the `Default`, not in `--parameter-overrides`. A later deploy that forgets the override would quietly reset CORS to localhost only.
+   - **Always run `sam build` after changing `template.yaml`**, or SAM says "No changes to deploy".
+
+**If deploy fails** with "Your account must be verified before you can add new CloudFront resources", the account is new. Open an AWS Support case: *Account and billing → Service limit → CloudFront*. Retry when AWS answers. Don't host anywhere else.
+
+### 6d. Upload the site
+
+```powershell
+cd frontend
+npm run build
+aws s3 sync dist s3://<FrontendBucketName> --delete
+aws cloudfront create-invalidation --distribution-id <FrontendDistributionId> --paths "/*"
+```
+
+- The build reads `.env.local`. Make sure it has `VITE_MOCK=0`, or the hosted site shows mock data.
+- Run the invalidation after every upload, or CloudFront keeps serving the old `index.html` for up to a day.
+
+**Done when:**
+- `FrontendUrl` loads over HTTPS, and http redirects to https;
+- the S3 object URL opened directly returns AccessDenied (the bucket is private);
+- register, status and cancel work from `FrontendUrl`;
+- `python -m pytest` still passes (54).
+
+**Cost:** CloudFront's always-free allowance (1 TB and 10 million requests a month) covers this. The S3 cost is a few cents.
+
+---
+
+## 7. Driving the replay and the demo (Step 9)
+
+**How the replay works:**
+- The app replays 19 Jan – 7 Feb 2026 on **one shared clock**.
+- The browser cannot move the clock; only the scripts can.
+- Each tick moves the clock 5 replay minutes. It evaluates every active journey and sends due emails.
+
+| Action | Command (repo root, credentials line first) |
+|---|---|
+| See the clock | Any journey's `as_of` on the status page |
+| Jump the clock | `python scripts/fogmode_cli.py tick --set-clock 2026-01-19T12:15:00+05:30` |
+| One tick (+5 min) | `python scripts/fogmode_cli.py tick` |
+| Many ticks | `1..90 \| % { python scripts/fogmode_cli.py tick; Start-Sleep 2 }` (90 ticks = 7.5 replay hours) |
+| Run the 3 scenarios by script | `python scripts/replay_fast.py --email <confirmed address> --assert` |
+
+- **Jumping back** in time is allowed. It removes reports after the new time.
+- **Journeys that have already ended stay ended.** Register again for a fresh copy: a cancelled journey can be registered again; for a finished one, use another browser profile.
+- `replay_fast.py` registers through the CLI, with your AWS identity, so its journeys **don't appear in the browser**. For a browser demo, register in the page and drive the clock with `tick`.
+
+**The demo, about 5 minutes (scenario S3, the missed connection with plan B):**
+1. **Before the audience arrives:**
+   1. Confirm the demo email's SNS subscription (`email` shows `confirmed`).
+   2. Set the clock: `tick --set-clock 2026-01-19T12:15:00+05:30`.
+2. **On `FrontendUrl`:** register 2026-01-19, 14117 → 12368, destination DDU, STANDARD, the demo email.
+3. **Start the tick loop.** The page shows `p_miss` rising past the 60% line.
+4. **The AT_RISK email arrives**, with plan B 12424 DBRT RAJDHANI. Show it in the inbox.
+5. **Keep ticking until about 19:15 replay time:** state ENDED · MISSED, and the MISSED email arrives.
+6. **Optional:** S2, the risk that recovers. Set the clock to `2026-01-19T04:40:00+05:30` and register 12180 → 14110, destination BZM.
+
+Record a backup screen recording of a full dry run. Store it in the project's private S3 bucket or on a team drive, not in git.
+
+**Done when:** the team has done one dry run, and the recording exists.
+
+---
+
+## 8. Final documentation (Step 10)
+
+Update `README.md`:
+1. **Status table:** Phase 7 → Done (deployed). Phase 8 → Done, once the demo works. Add a row for the frontend, with `FrontendUrl`.
+2. **"Frontend" section:**
+   - how to run it locally: `npm install`, `.env.local`, `npm run dev`;
+   - how to deploy it (§6d);
+   - mock mode.
+3. **Results:** the test-set numbers from `reports/model_report.md` and `reports/backtest_report.md`, including the honest ones:
+   - on the test period the model is only slightly better than the B1 baseline (+2%);
+   - it gains most in fog (+16%);
+   - q10–q90 coverage is 76.7% against an 80% target.
+4. **Limitations:** design.md §10 in plain words, plus these three:
+   - the replay clock is shared;
+   - the API URL has no rate limit (AWS WAF would add one for a public launch);
+   - CloudWatch logs are kept forever.
+5. **Data validation summary:** move it in from `docs/DATA_VALIDATION.md`.
+
+**Done when:** every team member has reviewed it.
+
+---
+
+## 9. Corrections to older docs (this file wins)
+
+| Older text | Correct |
+|---|---|
+| `docs/team/member4.md` task 2: trains.json "from `routes.parquet`" | `routes.parquet` doesn't exist. Use `eval.backtest.World` (Step 2) |
+| `docs/team/member4.md` task 4: "alert line at 0.50" | The alert threshold is **0.6** (`config/params.json` → `policy.theta_alert`). Read it from trains.json |
+| `docs/team/member4.md` task 6: demo driver | Already done (`pick_demo.py`, `replay_fast.py`) |
+| README status table: Phase 7 "Not started" | Deployed. Fix this in Step 10 |
+| member3.md task 11, "redeploy with `AllowedOrigin` = that URL" | Keep localhost too: make it a comma-separated list (§6b) |
+
+---
+
+## 10. Final checklist
+
+- [ ] `.gitignore` has the 3 frontend lines; `git status` shows no `.env.local`, `node_modules`, `dist` or `data/`.
+- [ ] `frontend/public/trains.json` has 92 trains; the dropdowns only offer combinations the API accepts.
+- [ ] All 4 mocks render; the real API works on localhost.
+- [ ] `FrontendUrl` works over HTTPS; the bucket is not public; CORS allows only localhost and `FrontendUrl`.
+- [ ] Times show as "hh:mm IST" whatever the viewer's timezone. Test by switching the computer's timezone.
+- [ ] No plan B, ended journeys, API errors and the unconfirmed-email reminder are all handled (Step 6).
+- [ ] Keyboard-only use works; state is shown in text, not only colour.
+- [ ] `python -m pytest` passes; `sam validate --lint` passes.
+- [ ] Demo dry run done; backup recording saved.
+- [ ] README updated and reviewed.
