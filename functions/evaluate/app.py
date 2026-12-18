@@ -168,6 +168,7 @@ def evaluate(tick, j):
         new["notify_count"] = j.get("notify_count", 0) + 1
         subject, body = message(kind, j, tick, a, plan_b)
         note = {"pk": j["pk"], "sk": f"NOTIFY#{new['notify_count']:04d}", "kind": kind, "user_id": j["user_id"],
+                "email_hash": store.email_hash(j["email"]),
                 "subject": subject, "message": body, "as_of_ts": tick.as_of, "delivery_status": "PENDING",
                 "expires_at": j.get("expires_at")}
     return new, note

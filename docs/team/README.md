@@ -63,7 +63,7 @@ Member 2 may refine these signatures but must update this file and tell Member 3
 
 ### C3. HTTP API: Member 3 → Member 4
 
-JourneyApiFn Function URL, AWS_IAM auth (the browser signs with temporary credentials from a Cognito identity pool, see member3.md task 8). All times are ISO 8601 in IST.
+JourneyApiFn Function URL, AWS_IAM auth: the browser signs every request (SigV4, service `lambda`, region `ap-south-1`) with temporary guest credentials from the Cognito identity pool (stack output `IdentityPoolId`). **The browser must also send `x-fogguard-owner: <key>`** on every call: a random key it creates once (32–128 of `A-Za-z0-9_-`, e.g. 24 random bytes base64url) and keeps in `localStorage`. Function URLs don't pass the Cognito identity on, so this key is what keeps one visitor's journeys apart from another's; a guest call without it gets 401. CORS allows the stack parameter `AllowedOrigin` (default `http://localhost:5173`). All times are ISO 8601 in IST.
 
 `POST /journeys`
 ```json

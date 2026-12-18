@@ -1,4 +1,5 @@
 """DynamoDB keys and item converters for table `fogmode`. design.md §7.4."""
+import hashlib
 import json
 import math
 from decimal import Decimal
@@ -23,8 +24,13 @@ def journey_key(jid):
     return {"pk": f"JOURNEY#{jid}", "sk": "META"}
 
 
-def user_key(user_id):
-    return {"pk": f"USER#{user_id}", "sk": "PROFILE"}
+def email_hash(email):
+    """SNS filter value for an address: one subscription per email, whoever registers it (SNS allows only one)."""
+    return hashlib.sha256(email.strip().lower().encode()).hexdigest()[:32]
+
+
+def email_key(h):
+    return {"pk": f"EMAIL#{h}", "sk": "SUBSCRIPTION"}
 
 
 def _plain(d):

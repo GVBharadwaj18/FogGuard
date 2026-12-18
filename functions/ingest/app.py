@@ -40,6 +40,24 @@ def events_between(s3, lo, hi):
     return [e for day in days for e in read_day(s3, day) if lo < e["event_ts"] <= hi]
 
 
+def rewind(table, new):
+    """The clock moved back (a demo re-run): drop every report after the new time, so no journey sees the future."""
+    kw = {"FilterExpression": Attr("pk").begins_with("RUN#"), "ProjectionExpression": "pk, sk, reports"}
+    dropped = 0
+    while True:
+        page = table.scan(**kw)
+        for it in page["Items"]:
+            late = [sn for sn, (_, ts) in (it.get("reports") or {}).items() if ts > new]
+            if late:
+                names = {f"#s{k}": sn for k, sn in enumerate(late)}
+                table.update_item(Key={"pk": it["pk"], "sk": it["sk"]}, ExpressionAttributeNames=names,
+                                  UpdateExpression="REMOVE " + ", ".join(f"reports.{n}" for n in names))
+                dropped += len(late)
+        if "LastEvaluatedKey" not in page:
+            return dropped
+        kw["ExclusiveStartKey"] = page["LastEvaluatedKey"]
+
+
 def handler(event, context):
     table, s3, events = _aws()
     tick_id = event.get("tick_id") or context.aws_request_id
@@ -50,6 +68,8 @@ def handler(event, context):
     if "set_clock" in event:
         new = int(dt.datetime.fromisoformat(event["set_clock"]).timestamp())
         lo = new - LOOKBACK_S
+        if new < old:
+            rewind(table, new)
     else:
         new = old + int(event.get("advance_min", 5)) * 60
         lo = old

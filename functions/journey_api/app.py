@@ -20,6 +20,7 @@ from fogmode.policy import new_state
 IST = dt.timezone(dt.timedelta(hours=5, minutes=30))
 PROFILES = {"FAST", "STANDARD", "STEP_FREE"}
 TTL_S = 3 * 86400
+OWNER_KEY = re.compile(r"[A-Za-z0-9_-]{32,128}")
 
 
 def resp(code, body):
@@ -31,10 +32,17 @@ def cnb_ts(date, minutes):
 
 
 def caller(event):
-    """Owner id from the SigV4-verified caller: the Cognito identity (browser guest role) or else the IAM principal."""
-    iam = (event["requestContext"].get("authorizer") or {}).get("iam") or {}
-    who = (iam.get("cognitoIdentity") or {}).get("identityId") or iam.get("userArn")
-    return hashlib.sha256(who.encode()).hexdigest()[:32] if who else None
+    """Owner id: the SigV4-verified principal, plus the browser's owner key for Cognito guests.
+
+    A Function URL does not pass the Cognito identity on, so every browser guest has the same principal
+    (assumed-role/<GuestRole>/CognitoIdentityCredentials). Each browser therefore sends a random key it made once
+    (x-fogguard-owner, 32-128 of [A-Za-z0-9_-]); a guest without one gets None (401). IAM users and roles may omit it.
+    """
+    who = ((event["requestContext"].get("authorizer") or {}).get("iam") or {}).get("userArn")
+    key = (event.get("headers") or {}).get("x-fogguard-owner", "")
+    if not who or (key and not OWNER_KEY.fullmatch(key)) or (who.endswith("/CognitoIdentityCredentials") and not key):
+        return None
+    return hashlib.sha256(f"{who}|{key}".encode()).hexdigest()[:32]
 
 
 def validate(table, b):
@@ -44,7 +52,7 @@ def validate(table, b):
         return None, f"must be text: {', '.join(bad)}"
     if missing := [k for k in need if not str(b.get(k) or "").strip()]:
         return None, f"missing: {', '.join(missing)}"
-    if len(b["email"]) > 254 or not re.fullmatch(r"[^@\s]+@[^@\s]+\.[^@\s]+", str(b["email"])):
+    if len(str(b["email"]).strip()) > 254 or not re.fullmatch(r"[^@\s]+@[^@\s]+\.[^@\s]+", str(b["email"]).strip()):
         return None, "email is not valid"
     profile = b.get("transfer_profile") or "STANDARD"
     if profile not in PROFILES:
@@ -72,7 +80,7 @@ def validate(table, b):
     for back in range(-1, 3):
         d2 = (dt.date.fromisoformat(b["journey_date"]) + dt.timedelta(days=-back)).isoformat()
         if pol[0] <= cnb_ts(d2, t2["cnb_dep_min"]) - arr <= pol[1] and get(store.run_key(t2["train_no"], d2)):
-            return {"user_id": b["user_id"], "email": b["email"], "profile": profile, "dest": dest,
+            return {"user_id": b["user_id"], "email": str(b["email"]).strip().lower(), "profile": profile, "dest": dest,
                     "leg1": {"train_no": t1["train_no"], "journey_date": b["journey_date"]},
                     "leg2": {"train_no": t2["train_no"], "journey_date": d2}}, None
     return None, f"no run of train {t2['train_no']} leaves Kanpur Central 10 min - 6 h after train {t1['train_no']} arrives"
@@ -85,12 +93,12 @@ def create(table, sns, b):
     raw = "|".join([j["user_id"], j["leg1"]["train_no"], j["leg1"]["journey_date"], j["leg2"]["train_no"], j["dest"]])
     jid = hashlib.sha256(raw.encode()).hexdigest()[:16]
     expires = int(time.time()) + TTL_S
-    user = table.get_item(Key=store.user_key(j["user_id"])).get("Item")
-    if not user or user.get("email") != j["email"]:
+    h = store.email_hash(j["email"])
+    if not table.get_item(Key=store.email_key(h)).get("Item"):
+        # same address + same filter = the same subscription, so a second user or a repeat is not an error
         sub = sns.subscribe(TopicArn=os.environ["TOPIC"], Protocol="email", Endpoint=j["email"], ReturnSubscriptionArn=True,
-                            Attributes={"FilterPolicy": json.dumps({"user_id": [j["user_id"]]})})
-        table.put_item(Item={**store.user_key(j["user_id"]), "email": j["email"], "subscription_arn": sub["SubscriptionArn"],
-                             "expires_at": expires})
+                            Attributes={"FilterPolicy": json.dumps({"email_hash": [h]})})
+        table.put_item(Item={**store.email_key(h), "subscription_arn": sub["SubscriptionArn"], "expires_at": expires})
     item = {**store.journey_key(jid), **j, **new_state(), "id": jid, "version": 0, "notify_count": 0,
             "gsi1pk": "ACTIVE", "gsi1sk": f"{j['leg1']['journey_date']}#{jid}", "expires_at": expires}
     try:

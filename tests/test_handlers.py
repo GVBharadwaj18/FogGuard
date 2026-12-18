@@ -74,9 +74,11 @@ def aws():
         yield t
 
 
-def call(method, path, body=None, who="arn:aws:iam::111122223333:user/me"):
+def call(method, path, body=None, who="arn:aws:iam::111122223333:user/me", key=None):
     ctx = {"http": {"method": method}, "authorizer": {"iam": {"userArn": who}} if who else None}
-    return api.handler({"requestContext": ctx, "rawPath": path, "body": json.dumps(body) if body else None}, CTX)
+    ev = {"requestContext": ctx, "rawPath": path, "body": json.dumps(body) if body else None,
+          "headers": {"x-fogguard-owner": key} if key else {}}
+    return api.handler(ev, CTX)
 
 
 def post(body, **kw):
@@ -162,7 +164,7 @@ def test_one_notify_item_one_email(aws, monkeypatch):
     monkeypatch.setattr(notify.boto3, "client", client)
     assert notify.handler(stream_record(note), CTX)["sent"] == 1
     assert notify.handler(stream_record(note), CTX)["sent"] == 0  # the stream delivered it twice
-    assert len(sent) == 1 and sent[0]["MessageAttributes"]["user_id"]["StringValue"] == ME
+    assert len(sent) == 1 and sent[0]["MessageAttributes"]["email_hash"]["StringValue"] == store.email_hash(BODY["email"])
     assert notes(aws, jid)[-1]["delivery_status"] == "SENT"
 
 
@@ -194,3 +196,33 @@ def test_journeys_belong_to_the_signed_caller(aws):
     assert aws.get_item(Key=store.journey_key(jid))["Item"]["gsi1pk"] == "ACTIVE"  # still active
     assert call("GET", f"/journeys/{jid}", who=None)["statusCode"] == 401
     assert post(BODY, who=None)["statusCode"] == 401
+
+
+def test_setting_the_clock_back_drops_future_reports(aws):
+    start = store.from_item(aws.get_item(Key=store.CLOCK)["Item"])["as_of_ts"]
+    tick(aws, n=12 * 6)
+    assert store.from_item(aws.get_item(Key=store.run_key("12001", DATE))["Item"])["reports"]  # reports arrived
+    back = dt.datetime.fromtimestamp(start, dt.timezone.utc).isoformat()
+    ingest.handler({"set_clock": back, "tick_id": "rewind"}, CTX)
+    reps = store.from_item(aws.get_item(Key=store.run_key("12001", DATE))["Item"])["reports"]
+    assert all(ts <= start for _, ts in reps.values())  # nothing from the future survives a re-run
+
+
+def test_two_callers_can_use_the_same_email(aws):
+    # SNS refuses a second subscription of one address with a different filter, so the filter is the address
+    a = post(BODY, who="arn:aws:iam::111122223333:user/laptop")
+    b = post({**BODY, "email": " A@Example.com "}, who="arn:aws:iam::111122223333:user/phone")
+    assert a["statusCode"] == 201 and b["statusCode"] == 201
+    subs = boto3.client("sns").list_subscriptions_by_topic(TopicArn=os.environ["TOPIC"])["Subscriptions"]
+    assert len(subs) == 1 and subs[0]["Endpoint"] == "a@example.com"
+
+
+def test_browser_guests_are_told_apart_by_their_owner_key(aws):
+    guest = "arn:aws:sts::111122223333:assumed-role/fogguard-GuestRole-X/CognitoIdentityCredentials"  # same for all guests
+    ka, kb = "a" * 32, "b" * 32
+    jid = json.loads(post(BODY, who=guest, key=ka)["body"])["id"]
+    assert call("GET", f"/journeys/{jid}", who=guest, key=ka)["statusCode"] == 200
+    assert call("GET", f"/journeys/{jid}", who=guest, key=kb)["statusCode"] == 404
+    assert call("DELETE", f"/journeys/{jid}", who=guest, key=kb)["statusCode"] == 404
+    assert call("GET", f"/journeys/{jid}", who=guest)["statusCode"] == 401  # a guest must send its key
+    assert post(BODY, who=guest, key="short")["statusCode"] == 401

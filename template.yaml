@@ -10,6 +10,10 @@ Parameters:
     Default: DISABLED
     AllowedValues: [ENABLED, DISABLED]
     Description: The 1-minute replay tick. Off by default; scripts/replay_fast.py drives the demo without it.
+  AllowedOrigin:
+    Type: String
+    Default: http://localhost:5173
+    Description: The frontend's origin (CORS). The Vite dev server by default; set the hosted URL when it exists.
 
 Globals:
   Function:
@@ -70,11 +74,58 @@ Resources:
     Properties:
       Handler: functions.journey_api.app.handler
       Timeout: 15
-      FunctionUrlConfig: {AuthType: AWS_IAM}
+      FunctionUrlConfig:
+        AuthType: AWS_IAM
+        Cors:
+          AllowOrigins: [!Ref AllowedOrigin]
+          AllowMethods: [GET, POST, DELETE]
+          AllowHeaders: [content-type, authorization, x-amz-date, x-amz-security-token, x-amz-content-sha256, x-fogguard-owner]
+          MaxAge: 300
       Policies:
         - DynamoDBCrudPolicy: {TableName: !Ref Table}
         - Statement:
             - {Effect: Allow, Action: sns:Subscribe, Resource: !Ref Topic}
+
+  # Browser access (member3.md task 8): Cognito guest credentials whose role may only call JourneyApiFn's URL. Function URLs
+  # don't pass the Cognito identity on, so each browser also sends its own random owner key (x-fogguard-owner).
+  IdentityPool:
+    Type: AWS::Cognito::IdentityPool
+    Properties:
+      IdentityPoolName: fogguard_guests
+      AllowUnauthenticatedIdentities: true
+      AllowClassicFlow: false
+
+  GuestRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: {Federated: cognito-identity.amazonaws.com}
+            Action: sts:AssumeRoleWithWebIdentity
+            Condition:
+              StringEquals: {"cognito-identity.amazonaws.com:aud": !Ref IdentityPool}
+              ForAnyValue:StringLike: {"cognito-identity.amazonaws.com:amr": unauthenticated}
+      Policies:
+        - PolicyName: call-journey-api-only
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action: lambda:InvokeFunctionUrl
+                Resource: !GetAtt JourneyApiFn.Arn
+                Condition: {StringEquals: {"lambda:FunctionUrlAuthType": AWS_IAM}}
+              - Effect: Allow  # Function URLs also need InvokeFunction; only through the URL, never a direct invoke
+                Action: lambda:InvokeFunction
+                Resource: !GetAtt JourneyApiFn.Arn
+                Condition: {Bool: {"lambda:InvokedViaFunctionUrl": "true"}}
+
+  IdentityPoolRoles:
+    Type: AWS::Cognito::IdentityPoolRoleAttachment
+    Properties:
+      IdentityPoolId: !Ref IdentityPool
+      Roles: {unauthenticated: !GetAtt GuestRole.Arn}
 
   IngestFn:
     Type: AWS::Serverless::Function
@@ -133,6 +184,63 @@ Resources:
               Filters:
                 - Pattern: '{"eventName": ["INSERT"], "dynamodb": {"Keys": {"sk": {"S": [{"prefix": "NOTIFY#"}]}}}}'
 
+  # Alarms (member3.md task 10): visible in the CloudWatch console; no action attached, so they cost nothing to trigger
+  DeadLetterAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmDescription: A notification failed 3 times and is waiting in fogmode-dlq
+      Namespace: AWS/SQS
+      MetricName: ApproximateNumberOfMessagesVisible
+      Dimensions: [{Name: QueueName, Value: !GetAtt DeadLetterQueue.QueueName}]
+      Statistic: Maximum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 0
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+
+  IngestErrorAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmDescription: IngestFn failed
+      Namespace: AWS/Lambda
+      MetricName: Errors
+      Dimensions: [{Name: FunctionName, Value: !Ref IngestFn}]
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 0
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+
+  EvaluateErrorAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmDescription: EvaluateFn failed
+      Namespace: AWS/Lambda
+      MetricName: Errors
+      Dimensions: [{Name: FunctionName, Value: !Ref EvaluateFn}]
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 0
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+
+  EvaluateSlowAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmDescription: EvaluateFn took over 30 s (its limit is 120 s)
+      Namespace: AWS/Lambda
+      MetricName: Duration
+      Dimensions: [{Name: FunctionName, Value: !Ref EvaluateFn}]
+      Statistic: Maximum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 30000
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+
 Outputs:
   ApiUrl:
     Value: !GetAtt JourneyApiFnUrl.FunctionUrl
@@ -140,6 +248,12 @@ Outputs:
     Value: !Ref ReplayBucket
   IngestFnName:
     Value: !Ref IngestFn
+  EvaluateFnName:
+    Value: !Ref EvaluateFn
+  TableName:
+    Value: !Ref Table
+  IdentityPoolId:
+    Value: !Ref IdentityPool
   TopicArn:
     Value: !Ref Topic
   DeadLetterQueueUrl:

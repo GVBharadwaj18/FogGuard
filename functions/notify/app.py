@@ -31,7 +31,7 @@ def handler(event, context):
             continue  # already sent, or another invocation is sending it
         try:
             sns.publish(TopicArn=os.environ["TOPIC"], Subject=item["subject"][:100], Message=item["message"],
-                        MessageAttributes={"user_id": {"DataType": "String", "StringValue": item["user_id"]}})
+                        MessageAttributes={"email_hash": {"DataType": "String", "StringValue": item["email_hash"]}})
         except Exception:
             table.update_item(Key=key, UpdateExpression="SET delivery_status = :p", ExpressionAttributeValues={":p": "PENDING"})
             raise

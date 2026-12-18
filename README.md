@@ -23,7 +23,7 @@ Train delay prediction and connection-risk alerts for Indian Railways, built for
 | 7 | AWS app | Not started |
 | 8 | Demo, tests, documentation | Not started |
 
-Phase 8 files (`scripts/replay_fast.py`, `eval/pick_demo.py`) are still stubs.
+Phase 7 is deployed (ap-south-1) and Phase 8's demo runs: `eval/pick_demo.py` picks S1/S2/S3 from the test period and `scripts/replay_fast.py --assert` passes all three twice in a row on the deployed stack. The frontend is still to do.
 
 ## Data (not in this repo)
 
@@ -60,11 +60,22 @@ sam build
 sam deploy --guided                      # stack name: fogguard; answer Y to "JourneyApiFn Function Url has no authentication" (it uses AWS_IAM)
 python scripts/load_tables.py            # TRAIN, RUN, WEATHER, CLOCK items (about 3,000)
 python scripts/build_replay.py           # test-period reports to S3, one file per day
-python scripts/fogmode_cli.py register --user me --email you@example.com --date 2026-01-25 --leg1 <train> --leg2 <train> --dest <code>
+python scripts/fogmode_cli.py register --email you@example.com --date 2026-01-25 --leg1 <train> --leg2 <train> --dest <code>
 #   confirm the SNS subscription email, then drive the replay:
 python scripts/fogmode_cli.py tick --set-clock 2026-01-25T06:00:00+05:30
 python scripts/fogmode_cli.py tick       # +5 replay minutes; or deploy with ScheduleState=ENABLED for one tick a minute
+python eval/pick_demo.py                 # demo scenarios S1/S2/S3 -> build/demo_scenarios.json
+python scripts/replay_fast.py --email you@example.com --assert   # replays all three on the stack (~1 min each)
 ```
+
+Deployed so far: stack `fogguard` in ap-south-1. Notes:
+- **`aws login` + Windows Application Control:** SAM and boto3 need the `awscrt` DLL to read an `aws login` session, and
+  Windows may block it ("An Application Control policy has blocked this file"). Hand them temporary keys from the AWS CLI
+  instead (PowerShell): `$c = aws configure export-credentials --profile fogguard --format process | ConvertFrom-Json;
+  $env:AWS_ACCESS_KEY_ID=$c.AccessKeyId; $env:AWS_SECRET_ACCESS_KEY=$c.SecretAccessKey; $env:AWS_SESSION_TOKEN=$c.SessionToken;
+  $env:AWS_DEFAULT_REGION="ap-south-1"`, then run `sam deploy` / the scripts without `--profile`.
+- **No reserved concurrency:** new accounts have a Lambda limit of 10, and AWS refuses any reservation then. Duplicate or
+  overlapping ticks are still safe: CLOCK and journey writes are conditional (`version`, `last_eval_ts`).
 
 ## Layout
 

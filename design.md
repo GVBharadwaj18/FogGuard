@@ -490,7 +490,7 @@ scripts/replay_fast.py (demo) ──────┤ {"advance_min": 5}
                                                                 ▼ (filter: INSERT, sk begins NOTIFY#)
                                                             NotifyFn ──▶ SNS fogmode-alerts ──▶ email
 
-scripts/fogmode_cli.py ──SigV4──▶ JourneyApiFn (Function URL, AWS_IAM) ──▶ JOURNEY, USER items + SNS subscribe
+scripts/fogmode_cli.py ──SigV4──▶ JourneyApiFn (Function URL, AWS_IAM) ──▶ JOURNEY, EMAIL items + SNS subscribe
 ```
 
 **Simplified from the previous design:**
@@ -508,7 +508,7 @@ EventBridge is still used for the Scheduler, the bus and the rule.
 | Weather | `WEATHER#<hour_ts>` / `CELLS` | {`cell_id`: [visibility, `fog_hours_12h`, temp, rh, wind, `precip_3h`]} for all 154 cells, so one read per tick (test period only) | Loader |
 | Clock | `CLOCK` / `REPLAY` | `as_of_ts`, version, `last_tick_id` | IngestFn |
 | Network | `CLOCK` / `NETWORK` | reports of the last 60 replay minutes [event_ts, delay, run, station_no], for `network_delay_60m` | IngestFn |
-| User | `USER#<user_id>` / `PROFILE` | email, subscription ARN | JourneyApiFn |
+| Email | `EMAIL#<email_hash>` / `SUBSCRIPTION` | subscription ARN (one SNS subscription per address) | JourneyApiFn |
 | Journey | `JOURNEY#<id>` / `META` | user_id, journey_date, leg 1 and leg 2 `train_no`, destination code, state, streaks, last p_miss, plan B, `last_notified_ts`, version, `last_eval_ts`, `gsi1pk`=`ACTIVE` (removed at the end), `gsi1sk`=`<journey_date>#<id>` | JourneyApiFn, EvaluateFn |
 | Notification | `JOURNEY#<id>` / `NOTIFY#<nnnn>` | kind, payload, `delivery_status` (PENDING / SENDING / SENT) | EvaluateFn, NotifyFn |
 
@@ -521,16 +521,16 @@ EventBridge is still used for the Scheduler, the bus and the rule.
 ### 7.5 Lambda functions
 
 - **JourneyApiFn**
-  - `POST /journeys {email, journey_date, leg1_train_no, leg2_train_no, destination_code, transfer_profile}`. The owner (`user_id`) is a hash of the SigV4-signed caller (the Cognito identity, else the IAM principal), never a body field; GET and DELETE return 404 for another caller's journey. `transfer_profile` is FAST, STANDARD (the default) or STEP_FREE. `journey_date` is leg 1's start date; leg 2's run is the one that leaves CNB 10 min – 6 h after leg 1's scheduled arrival (it may have started a day or two earlier).
+  - `POST /journeys {email, journey_date, leg1_train_no, leg2_train_no, destination_code, transfer_profile}`. The owner (`user_id`) is a hash of the SigV4-signed principal plus the `x-fogguard-owner` header (a random key each browser makes once; required for Cognito guests, because a Function URL does not pass the Cognito identity on and all guests share one principal), never a body field; GET and DELETE return 404 for another caller's journey. `transfer_profile` is FAST, STANDARD (the default) or STEP_FREE. `journey_date` is leg 1's start date; leg 2's run is the one that leaves CNB 10 min – 6 h after leg 1's scheduled arrival (it may have started a day or two earlier).
   - Validates:
     - both trains are in scope, stop at CNB, and run on that date;
     - the destination comes after CNB on leg 2;
     - leg 2's scheduled CNB departure − leg 1's scheduled CNB arrival is between 10 min and 6 h.
-  - Creates the journey with `attribute_not_exists` (a repeat request returns the same id) and subscribes the email with filter `{"user_id": [...]}`.
+  - Creates the journey with `attribute_not_exists` (a repeat request returns the same id) and subscribes the email with filter `{"email_hash": [...]}` unless that address is already subscribed (SNS allows one subscription per address, so the filter is the address, not the user).
   - Also `GET` and `DELETE /journeys/{id}`.
 - **IngestFn**
   - Normal tick `{"advance_min": 5}`: advances CLOCK by `advance_min`, then reads replay events with `event_ts` in (old, new] from the date files that range touches.
-  - Jump `{"set_clock": "<ISO time>"}`, used by `replay_fast.py --start`: sets CLOCK and applies all events from the previous 3 days up to that time, so trains already running have their earlier reports.
+  - Jump `{"set_clock": "<ISO time>"}`, used by `replay_fast.py --start`: sets CLOCK and applies all events from the previous 3 days up to that time, so trains already running have their earlier reports. Setting the clock back (a demo re-run) first removes every report after the new time.
   - In both cases it writes the events into RUN states, then publishes `TickIngested {as_of_ts}`.
   - `load_tables.py` sets the first CLOCK value to 2026-01-19 00:00 IST.
   - Missing reports in the data simply never arrive, so the app meets real gaps.
@@ -538,7 +538,7 @@ EventBridge is still used for the Scheduler, the bus and the rule.
   - Loads every SCHED item once per container (a few hundred items).
   - Then, for each active journey: build inputs → predict → p_miss → policy → conditional write, plus a NOTIFY item in the same transaction when emailing.
 - **NotifyFn**
-  - Claims the item (PENDING → SENDING, or SENDING older than 60 s), publishes to SNS with attribute `user_id`, then marks it SENT.
+  - Claims the item (PENDING → SENDING, or SENDING older than 60 s), publishes to SNS with attribute `email_hash`, then marks it SENT.
   - 2 retries, then the dead-letter queue `fogmode-dlq`.
 
 **Message example:**
