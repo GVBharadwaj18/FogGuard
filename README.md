@@ -1,4 +1,4 @@
-# Fog Mode / FogGuard AI
+# Fog Mode / FogGuard-AI
 
 Proactive connection-risk alerts for two-train journeys on Indian Railways' North India fog belt: warn the passenger when the connection is at risk under patchy train updates, and name the next service they can take.
 
