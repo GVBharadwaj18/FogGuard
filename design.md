@@ -521,7 +521,7 @@ EventBridge is still used for the Scheduler, the bus and the rule.
 ### 7.5 Lambda functions
 
 - **JourneyApiFn**
-  - `POST /journeys {user_id, email, journey_date, leg1_train_no, leg2_train_no, destination_code, transfer_profile}`. `transfer_profile` is FAST, STANDARD (the default) or STEP_FREE. `journey_date` is leg 1's start date; leg 2's run is the one that leaves CNB 10 min – 6 h after leg 1's scheduled arrival (it may have started a day or two earlier).
+  - `POST /journeys {email, journey_date, leg1_train_no, leg2_train_no, destination_code, transfer_profile}`. The owner (`user_id`) is a hash of the SigV4-signed caller (the Cognito identity, else the IAM principal), never a body field; GET and DELETE return 404 for another caller's journey. `transfer_profile` is FAST, STANDARD (the default) or STEP_FREE. `journey_date` is leg 1's start date; leg 2's run is the one that leaves CNB 10 min – 6 h after leg 1's scheduled arrival (it may have started a day or two earlier).
   - Validates:
     - both trains are in scope, stop at CNB, and run on that date;
     - the destination comes after CNB on leg 2;

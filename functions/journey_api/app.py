@@ -1,6 +1,7 @@
 """JourneyApiFn (Function URL, AWS_IAM): POST/GET/DELETE /journeys. design.md §7.5.
 
-POST /journeys {user_id, email, journey_date, leg1_train_no, leg2_train_no, destination_code, transfer_profile}
+POST /journeys {email, journey_date, leg1_train_no, leg2_train_no, destination_code, transfer_profile}
+The owner (user_id) is the signed caller, never a body field: a caller can only see, change and get alerts for its own journeys.
 journey_date is leg 1's start date. Leg 2's run is the one that leaves CNB 10 min - 6 h after leg 1's scheduled arrival.
 """
 import base64
@@ -29,18 +30,27 @@ def cnb_ts(date, minutes):
     return int(dt.datetime.combine(dt.date.fromisoformat(date), dt.time(), IST).timestamp()) + round(minutes * 60)
 
 
+def caller(event):
+    """Owner id from the SigV4-verified caller: the Cognito identity (browser guest role) or else the IAM principal."""
+    iam = (event["requestContext"].get("authorizer") or {}).get("iam") or {}
+    who = (iam.get("cognitoIdentity") or {}).get("identityId") or iam.get("userArn")
+    return hashlib.sha256(who.encode()).hexdigest()[:32] if who else None
+
+
 def validate(table, b):
     """Returns (journey fields, None) or (None, error message)."""
     need = ["user_id", "email", "journey_date", "leg1_train_no", "leg2_train_no", "destination_code"]
+    if bad := [k for k in need + ["transfer_profile"] if not isinstance(b.get(k) or "", (str, int)) or isinstance(b.get(k), bool)]:
+        return None, f"must be text: {', '.join(bad)}"
     if missing := [k for k in need if not str(b.get(k) or "").strip()]:
         return None, f"missing: {', '.join(missing)}"
-    if not re.fullmatch(r"[^@\s]+@[^@\s]+\.[^@\s]+", b["email"]):
+    if len(b["email"]) > 254 or not re.fullmatch(r"[^@\s]+@[^@\s]+\.[^@\s]+", str(b["email"])):
         return None, "email is not valid"
     profile = b.get("transfer_profile") or "STANDARD"
     if profile not in PROFILES:
         return None, f"transfer_profile must be one of {sorted(PROFILES)}"
     try:
-        dt.date.fromisoformat(b["journey_date"])
+        dt.date.fromisoformat(str(b["journey_date"]))
     except ValueError:
         return None, "journey_date must be YYYY-MM-DD"
     get = lambda key: table.get_item(Key=key).get("Item")
@@ -52,7 +62,7 @@ def validate(table, b):
         return None, "leg 1 and leg 2 must be different trains"
     if t1["cnb_arr_min"] is None or t2["cnb_dep_min"] is None:
         return None, "leg 1 must arrive at Kanpur Central and leg 2 must depart from it"
-    dest = b["destination_code"].strip().upper()
+    dest = str(b["destination_code"]).strip().upper()
     if dest not in {s["code"] for sn, s in t2["stops"].items() if int(sn) > t2["hub_sn"]}:
         return None, f"{dest} is not a stop after Kanpur Central on train {t2['train_no']} (within 500 km)"
     if not get(store.run_key(t1["train_no"], b["journey_date"])):
@@ -93,20 +103,24 @@ def create(table, sns, b):
 def handler(event, context):
     table, sns = boto3.resource("dynamodb").Table(os.environ["TABLE"]), boto3.client("sns")
     method, path = event["requestContext"]["http"]["method"], event.get("rawPath", "/").rstrip("/")
-    body = event.get("body") or "{}"
-    if event.get("isBase64Encoded"):
-        body = base64.b64decode(body).decode()
+    owner = caller(event)
+    if not owner:
+        return resp(401, {"error": "signed request required"})
     if method == "POST" and path == "/journeys":
         try:
-            return create(table, sns, json.loads(body))
-        except (json.JSONDecodeError, AttributeError):
+            body = event.get("body") or "{}"
+            b = json.loads(base64.b64decode(body).decode() if event.get("isBase64Encoded") else body)
+        except ValueError:  # bad JSON, bad base64 or bad UTF-8
+            b = None
+        if not isinstance(b, dict):
             return resp(400, {"error": "body must be a JSON object"})
+        return create(table, sns, {**b, "user_id": owner})
     m = re.fullmatch(r"/journeys/([0-9a-f]{16})", path)
     if not m:
         return resp(404, {"error": "not found"})
     key = store.journey_key(m.group(1))
     item = table.get_item(Key=key).get("Item")
-    if not item:
+    if not item or item.get("user_id") != owner:  # someone else's journey looks the same as a missing one
         return resp(404, {"error": "no such journey"})
     if method == "GET":
         j = store.from_item(item)

@@ -32,6 +32,19 @@ def fit_b1(train_rows):
             "bucket": _table(base, ["bucket"])}
 
 
+KEYS = {"pair": ["train_no", "i_station_no", "j_station_no"], "type_bucket": ["type_code", "bucket"], "bucket": ["bucket"]}
+
+
+def save_b1(b1, folder):
+    """Parquet, not pickle: loading a pickle can run code, and model files get passed between teammates."""
+    for name, t in b1.items():
+        t.reset_index().to_parquet(folder / f"b1_{name}.parquet", index=False)
+
+
+def load_b1(folder):
+    return {name: pd.read_parquet(folder / f"b1_{name}.parquet").set_index(keys) for name, keys in KEYS.items()}
+
+
 def predict_b1(b1, rows):
     """Returns q10, q50, q90 arrays; each row uses the most specific table with >= 10 samples."""
     d = rows.assign(bucket=bucket(rows.stops_ahead), type_code=rows.type_code.astype(str))

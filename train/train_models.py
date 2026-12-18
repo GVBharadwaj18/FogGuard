@@ -4,7 +4,6 @@ Writes model/lgbm_v{1,2}_q{10,50,90}.txt, model/choice.json and reports/model_re
 Run: python train/train_models.py
 """
 import json
-import pickle
 import pathlib
 import sys
 import time
@@ -18,7 +17,7 @@ ROOT = pathlib.Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 from eval.evaluate import breakdowns, metrics  # noqa: E402
 from fogmode.features import FEATURES_V1, FEATURES_V2  # noqa: E402
-from train.baselines import fit_b1, predict_b1  # noqa: E402
+from train.baselines import fit_b1, predict_b1, save_b1  # noqa: E402
 
 P, MODEL = ROOT / "data" / "processed", ROOT / "model"
 PARAMS = json.loads((ROOT / "config" / "params.json").read_text())
@@ -113,7 +112,7 @@ def main():
     silence = pd.DataFrame({"b": ob, "pred": tp[ships][1]}).groupby("b", observed=True).pred.agg(rows="size", pred="median")
     write_report(val, test, choice, breakdowns(te, tp[ships][1]), models[lgbm_star][0.5], v1_fog, v2_fog, ships, silence)
 
-    pickle.dump(b1, open(MODEL / "b1_tables.pkl", "wb"))
+    save_b1(b1, MODEL)
     print(f"done in {time.time() - t0:.0f} s")
 
 

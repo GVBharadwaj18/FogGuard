@@ -74,12 +74,17 @@ def aws():
         yield t
 
 
-def post(body):
-    ev = {"requestContext": {"http": {"method": "POST"}}, "rawPath": "/journeys", "body": json.dumps(body)}
-    return api.handler(ev, CTX)
+def call(method, path, body=None, who="arn:aws:iam::111122223333:user/me"):
+    ctx = {"http": {"method": method}, "authorizer": {"iam": {"userArn": who}} if who else None}
+    return api.handler({"requestContext": ctx, "rawPath": path, "body": json.dumps(body) if body else None}, CTX)
 
 
-BODY = {"user_id": "u1", "email": "a@example.com", "journey_date": DATE, "leg1_train_no": "12001",
+def post(body, **kw):
+    return call("POST", "/journeys", body, **kw)
+
+
+ME = api.caller({"requestContext": {"authorizer": {"iam": {"userArn": "arn:aws:iam::111122223333:user/me"}}}})
+BODY = {"email": "a@example.com", "journey_date": DATE, "leg1_train_no": "12001",
         "leg2_train_no": "12002", "destination_code": "ETW"}
 
 
@@ -107,9 +112,12 @@ def test_api_validates_and_repeats(aws):
     assert post({**BODY, "leg2_train_no": "12001"})["statusCode"] == 400
     assert post({**BODY, "journey_date": "2026-01-26"})["statusCode"] == 400  # no run that day
     assert post({**BODY, "email": "nope"})["statusCode"] == 400
-    get = api.handler({"requestContext": {"http": {"method": "GET"}}, "rawPath": f"/journeys/{jid}"}, CTX)
+    for bad in ({**BODY, "email": ["a@b.c"]}, {**BODY, "transfer_profile": {"x": 1}}, {**BODY, "leg1_train_no": True}):
+        assert post(bad)["statusCode"] == 400  # wrong types give 400, never 500
+    assert call("POST", "/journeys", None)["statusCode"] == 400
+    get = call("GET", f"/journeys/{jid}")
     assert json.loads(get["body"])["state"] == "OK"
-    api.handler({"requestContext": {"http": {"method": "DELETE"}}, "rawPath": f"/journeys/{jid}"}, CTX)
+    call("DELETE", f"/journeys/{jid}")
     assert "gsi1pk" not in aws.get_item(Key=store.journey_key(jid))["Item"]
 
 
@@ -154,7 +162,7 @@ def test_one_notify_item_one_email(aws, monkeypatch):
     monkeypatch.setattr(notify.boto3, "client", client)
     assert notify.handler(stream_record(note), CTX)["sent"] == 1
     assert notify.handler(stream_record(note), CTX)["sent"] == 0  # the stream delivered it twice
-    assert len(sent) == 1 and sent[0]["MessageAttributes"]["user_id"]["StringValue"] == "u1"
+    assert len(sent) == 1 and sent[0]["MessageAttributes"]["user_id"]["StringValue"] == ME
     assert notes(aws, jid)[-1]["delivery_status"] == "SENT"
 
 
@@ -175,3 +183,14 @@ def test_publish_failure_returns_item_to_pending(aws, monkeypatch):
     with pytest.raises(RuntimeError):
         notify.handler(stream_record(note), CTX)
     assert notes(aws, jid)[-1]["delivery_status"] == "PENDING"  # so the stream's retry (then the DLQ) can resend it
+
+
+def test_journeys_belong_to_the_signed_caller(aws):
+    jid = json.loads(post({**BODY, "user_id": "someone-else"})["body"])["id"]  # a body user_id is ignored
+    assert aws.get_item(Key=store.journey_key(jid))["Item"]["user_id"] == ME
+    other = "arn:aws:iam::111122223333:user/attacker"
+    assert call("GET", f"/journeys/{jid}", who=other)["statusCode"] == 404
+    assert call("DELETE", f"/journeys/{jid}", who=other)["statusCode"] == 404
+    assert aws.get_item(Key=store.journey_key(jid))["Item"]["gsi1pk"] == "ACTIVE"  # still active
+    assert call("GET", f"/journeys/{jid}", who=None)["statusCode"] == 401
+    assert post(BODY, who=None)["statusCode"] == 401

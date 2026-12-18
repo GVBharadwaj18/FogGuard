@@ -6,12 +6,16 @@ Run after train/train_models.py: python train/export.py
 """
 import json
 import pathlib
-import pickle
+
+import sys
 
 import lightgbm as lgb
 import pandas as pd
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+from train.baselines import load_b1  # noqa: E402
+
 MODEL, P = ROOT / "model", ROOT / "data" / "processed"
 
 
@@ -28,7 +32,7 @@ def main():
             "shipped": choice["shipped"], "lgbm_star": choice["lgbm_star"], "weather_kept": choice["weather_kept"]}
     (MODEL / "meta.json").write_text(json.dumps(meta, indent=2), encoding="utf-8")
 
-    b1 = pickle.load(open(MODEL / "b1_tables.pkl", "rb"))
+    b1 = load_b1(MODEL)
     hub_no = pd.read_parquet(P / "stops.parquet", columns=["train_no", "station_no", "station_code"]).query("station_code == 'CNB'")
     hub_no = hub_no.drop_duplicates("train_no").set_index("train_no").station_no
     pair = b1["pair"].reset_index()

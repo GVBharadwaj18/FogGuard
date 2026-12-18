@@ -67,7 +67,7 @@ JourneyApiFn Function URL, AWS_IAM auth (the browser signs with temporary creden
 
 `POST /journeys`
 ```json
-{"user_id": "u-123", "email": "a@b.com", "journey_date": "2026-01-24",
+{"email": "a@b.com", "journey_date": "2026-01-24",
  "leg1_train_no": "12301", "leg2_train_no": "12555", "destination_code": "GKP"}
 ```
 → `201 {"journey_id": "j-..."}`; `200` with the same id on a repeat. `400 {"error": "<field>: <reason>"}` on bad input: unknown train, not in scope, doesn't run that date, destination not after CNB, slack not 15 min – 6 h.

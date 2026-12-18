@@ -22,7 +22,7 @@ from sklearn.ensemble import RandomForestRegressor
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 from eval.evaluate import metrics  # noqa: E402
-from train.baselines import predict_b1  # noqa: E402
+from train.baselines import load_b1, predict_b1  # noqa: E402
 
 P, MODEL = ROOT / "data" / "processed", ROOT / "model"
 PARAMS = json.loads((ROOT / "config" / "params.json").read_text())
@@ -95,8 +95,7 @@ def main():
     tr, xtr = load("train", cats, feats)
     va, xva = load("val", cats, feats)
     te, xte = load("test", cats, feats)
-    import pickle
-    b1 = pickle.load(open(MODEL / "b1_tables.pkl", "rb"))
+    b1 = load_b1(MODEL)
     val, test, secs = {}, {}, {}
     for name, data in [("B0 persistence", None), ("B1 historical quantiles", None)]:
         pv = (None, np.zeros(len(va)), None) if name.startswith("B0") else predict_b1(b1, va)

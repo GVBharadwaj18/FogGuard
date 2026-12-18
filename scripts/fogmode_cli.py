@@ -1,6 +1,6 @@
 """Phase 7. Command-line client for JourneyApiFn, signing requests with your AWS credentials (SigV4).
 
-  python scripts/fogmode_cli.py register --user u1 --email you@example.com --date 2026-01-25 --leg1 12419 --leg2 12034 --dest ETW [--profile STANDARD]
+  python scripts/fogmode_cli.py register --email you@example.com --date 2026-01-25 --leg1 12419 --leg2 12034 --dest ETW [--profile STANDARD]
   python scripts/fogmode_cli.py get <journey id>
   python scripts/fogmode_cli.py delete <journey id>
   python scripts/fogmode_cli.py tick [--advance 5 | --set-clock 2026-01-25T06:00:00+05:30]   (invokes IngestFn directly)
@@ -39,7 +39,7 @@ def main():
     ap.add_argument("--url")
     sub = ap.add_subparsers(dest="cmd", required=True)
     r = sub.add_parser("register")
-    for a in ("user", "email", "date", "leg1", "leg2", "dest"):
+    for a in ("email", "date", "leg1", "leg2", "dest"):
         r.add_argument(f"--{a}", required=True)
     r.add_argument("--profile", default="STANDARD", choices=["FAST", "STANDARD", "STEP_FREE"])
     for c in ("get", "delete"):
@@ -56,7 +56,7 @@ def main():
         return
     url = a.url or output("ApiUrl")
     if a.cmd == "register":
-        body = {"user_id": a.user, "email": a.email, "journey_date": a.date, "leg1_train_no": a.leg1,
+        body = {"email": a.email, "journey_date": a.date, "leg1_train_no": a.leg1,
                 "leg2_train_no": a.leg2, "destination_code": a.dest, "transfer_profile": a.profile}
         code, res = call(url, "POST", "/journeys", body)
     else:
