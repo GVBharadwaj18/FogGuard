@@ -57,6 +57,20 @@ Resources:
       PublicAccessBlockConfiguration:
         {BlockPublicAcls: true, BlockPublicPolicy: true, IgnorePublicAcls: true, RestrictPublicBuckets: true}
 
+  ReplayBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket: !Ref ReplayBucket
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: HttpsOnly
+            Effect: Deny
+            Principal: "*"
+            Action: "s3:*"
+            Resource: [!GetAtt ReplayBucket.Arn, !Sub "${ReplayBucket.Arn}/*"]
+            Condition: {Bool: {"aws:SecureTransport": "false"}}
+
   Bus:
     Type: AWS::Events::EventBus
     Properties: {Name: fogmode-bus}
@@ -85,6 +99,7 @@ Resources:
         - DynamoDBCrudPolicy: {TableName: !Ref Table}
         - Statement:
             - {Effect: Allow, Action: sns:Subscribe, Resource: !Ref Topic}
+            - {Effect: Allow, Action: sns:GetSubscriptionAttributes, Resource: [!Ref Topic, !Sub "${Topic}:*"]}  # AWS checks it on the topic
 
   # Browser access (member3.md task 8): Cognito guest credentials whose role may only call JourneyApiFn's URL. Function URLs
   # don't pass the Cognito identity on, so each browser also sends its own random owner key (x-fogguard-owner).

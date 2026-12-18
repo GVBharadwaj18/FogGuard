@@ -35,6 +35,8 @@ The data is about 1 GB, and the delay dataset has no stated licence, so `data/` 
 | `stations.json` | [datameet/railways stations.json](https://raw.githubusercontent.com/datameet/railways/master/stations.json) |
 | Weather (incl. visibility) | Fetched by `pipeline/fetch_weather.py` from the [Open-Meteo Historical Forecast API](https://open-meteo.com/en/docs/historical-forecast-api). Nothing to download |
 
+These sources are read once, offline, to build the dataset; the running app uses only AWS services (below). Keep your copy of `data/` in the project's private S3 bucket, not in git.
+
 These are in the repo, under `config/`:
 - `holidays.csv`: the 2025 and 2026 government gazetted holidays (DoPT Annexure-I).
 - `station_renames.csv`: stations renamed since 2016, mapped to their old codes.
@@ -92,6 +94,23 @@ reports/    data_card, eda, model_report, backtest_report
 tests/
 template.yaml   AWS SAM: table, bus, rule, scheduler, bucket, 4 functions, SNS topic, dead-letter queue
 ```
+
+## AWS services used
+
+Everything that runs is on AWS (one SAM stack, ap-south-1):
+
+| Service | Use |
+|---|---|
+| AWS Lambda | IngestFn, EvaluateFn, NotifyFn, JourneyApiFn (Function URL, IAM auth) |
+| Amazon DynamoDB | Trains, runs, weather, journeys, notifications (stream → NotifyFn) |
+| Amazon S3 | Replay files; frontend files; data and model copies |
+| Amazon CloudFront | Serves the frontend over HTTPS |
+| Amazon Cognito (identity pool) | Guest credentials for the browser, allowed to call only the journey API |
+| Amazon EventBridge | Bus and rule (tick → EvaluateFn), Scheduler (1-minute replay tick, off by default) |
+| Amazon SNS | Alert emails |
+| Amazon SQS | Dead-letter queue for failed notifications |
+| Amazon CloudWatch | Logs and 4 alarms |
+| AWS CloudFormation / SAM | Deploys all of the above |
 
 ## Data credits
 

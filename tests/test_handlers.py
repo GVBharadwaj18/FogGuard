@@ -107,9 +107,9 @@ def tick(t, n=1, tick_id=None):
 def test_api_validates_and_repeats(aws):
     r = post(BODY)
     assert r["statusCode"] == 201
-    jid = json.loads(r["body"])["id"]
+    jid = json.loads(r["body"])["journey_id"]
     again = post(BODY)
-    assert again["statusCode"] == 200 and json.loads(again["body"])["id"] == jid
+    assert again["statusCode"] == 200 and json.loads(again["body"])["journey_id"] == jid
     assert post({**BODY, "destination_code": "AAA"})["statusCode"] == 400  # not after CNB on leg 2
     assert post({**BODY, "leg2_train_no": "12001"})["statusCode"] == 400
     assert post({**BODY, "journey_date": "2026-01-26"})["statusCode"] == 400  # no run that day
@@ -124,7 +124,7 @@ def test_api_validates_and_repeats(aws):
 
 
 def test_same_tick_twice_changes_nothing(aws):
-    jid = json.loads(post(BODY)["body"])["id"]
+    jid = json.loads(post(BODY)["body"])["journey_id"]
     out = tick(aws, tick_id="t-1")
     j1, run1 = aws.get_item(Key=store.journey_key(jid))["Item"], aws.get_item(Key=store.run_key("12001", DATE))["Item"]
     assert ingest.handler({"advance_min": 5, "tick_id": "t-1"}, CTX)["skipped"]
@@ -135,7 +135,7 @@ def test_same_tick_twice_changes_nothing(aws):
 
 
 def test_missed_connection_end_to_end(aws):
-    jid = json.loads(post(BODY)["body"])["id"]
+    jid = json.loads(post(BODY)["body"])["journey_id"]
     tick(aws, n=12 * 6)  # 6 replay hours
     j = store.from_item(aws.get_item(Key=store.journey_key(jid))["Item"])
     assert j["state"] == "ENDED" and j["end_reason"] == "MISSED" and "gsi1pk" not in j
@@ -150,7 +150,7 @@ def stream_record(note):
 
 
 def test_one_notify_item_one_email(aws, monkeypatch):
-    jid = json.loads(post(BODY)["body"])["id"]
+    jid = json.loads(post(BODY)["body"])["journey_id"]
     tick(aws, n=12 * 6)
     note = notes(aws, jid)[-1]
     sent = []
@@ -169,7 +169,7 @@ def test_one_notify_item_one_email(aws, monkeypatch):
 
 
 def test_publish_failure_returns_item_to_pending(aws, monkeypatch):
-    jid = json.loads(post(BODY)["body"])["id"]
+    jid = json.loads(post(BODY)["body"])["journey_id"]
     tick(aws, n=12 * 6)
     note = notes(aws, jid)[-1]
     real = boto3.client
@@ -188,7 +188,7 @@ def test_publish_failure_returns_item_to_pending(aws, monkeypatch):
 
 
 def test_journeys_belong_to_the_signed_caller(aws):
-    jid = json.loads(post({**BODY, "user_id": "someone-else"})["body"])["id"]  # a body user_id is ignored
+    jid = json.loads(post({**BODY, "user_id": "someone-else"})["body"])["journey_id"]  # a body user_id is ignored
     assert aws.get_item(Key=store.journey_key(jid))["Item"]["user_id"] == ME
     other = "arn:aws:iam::111122223333:user/attacker"
     assert call("GET", f"/journeys/{jid}", who=other)["statusCode"] == 404
@@ -220,9 +220,63 @@ def test_two_callers_can_use_the_same_email(aws):
 def test_browser_guests_are_told_apart_by_their_owner_key(aws):
     guest = "arn:aws:sts::111122223333:assumed-role/fogguard-GuestRole-X/CognitoIdentityCredentials"  # same for all guests
     ka, kb = "a" * 32, "b" * 32
-    jid = json.loads(post(BODY, who=guest, key=ka)["body"])["id"]
+    jid = json.loads(post(BODY, who=guest, key=ka)["body"])["journey_id"]
     assert call("GET", f"/journeys/{jid}", who=guest, key=ka)["statusCode"] == 200
     assert call("GET", f"/journeys/{jid}", who=guest, key=kb)["statusCode"] == 404
     assert call("DELETE", f"/journeys/{jid}", who=guest, key=kb)["statusCode"] == 404
     assert call("GET", f"/journeys/{jid}", who=guest)["statusCode"] == 401  # a guest must send its key
     assert post(BODY, who=guest, key="short")["statusCode"] == 401
+
+
+def test_get_matches_contract_c3(aws):
+    jid = json.loads(post(BODY)["body"])["journey_id"]
+    tick(aws, n=12 * 6)
+    v = json.loads(call("GET", f"/journeys/{jid}")["body"])
+    assert {"journey_id", "state", "end_reason", "as_of", "journey_date", "leg1", "leg2", "p_miss", "p_miss_history",
+            "plan_b", "notifications", "email"} <= set(v)
+    assert v["as_of"].endswith("+05:30") and v["leg1"]["sched_cnb"].endswith("+05:30")
+    assert set(v["leg1"]["delay_min"]) == {"q10", "q50", "q90"} and v["leg1"]["reported_at_cnb"] is False  # ended MISSED before 12001 reached CNB
+    assert 0 < len(v["p_miss_history"]) <= 72 and v["notifications"][-1] == {**v["notifications"][-1], "kind": "MISSED"}
+    assert v["plan_b"]["train_no"] == "12003" and v["plan_b"]["sched_cnb_dep"].endswith("+05:30")
+
+
+def test_delete_keeps_a_real_outcome_and_a_cancelled_journey_can_be_registered_again(aws):
+    jid = json.loads(post(BODY)["body"])["journey_id"]
+    assert call("DELETE", f"/journeys/{jid}")["statusCode"] == 204
+    again = post(BODY)
+    assert again["statusCode"] == 201 and json.loads(again["body"])["journey_id"] == jid  # cancelled -> fresh copy
+    tick(aws, n=12 * 6)
+    assert [n["kind"] for n in notes(aws, jid)][-1] == "MISSED"  # NOTIFY numbering did not collide
+    call("DELETE", f"/journeys/{jid}")
+    assert aws.get_item(Key=store.journey_key(jid))["Item"]["end_reason"] == "MISSED"  # ended journeys keep their outcome
+
+
+def test_journey_already_over_at_replay_time_is_refused(aws):
+    aws.update_item(Key=store.CLOCK, UpdateExpression="SET as_of_ts = :t", ExpressionAttributeValues={":t": MID + 12 * 3600})
+    r = post(BODY)
+    assert r["statusCode"] == 400 and "already left" in json.loads(r["body"])["error"]
+
+
+def test_new_email_addresses_are_capped_per_day(aws):
+    day = dt.datetime.now(dt.timezone.utc).date().isoformat()
+    aws.put_item(Item={"pk": "LIMIT#NEW_EMAILS", "sk": day, "n": api.MAX_NEW_EMAILS_PER_DAY})
+    assert post({**BODY, "email": "new@example.com"})["statusCode"] == 429
+
+
+def test_an_unsubscribed_address_is_subscribed_again(aws):
+    post(BODY)
+    sns = boto3.client("sns")
+    for s in sns.list_subscriptions_by_topic(TopicArn=os.environ["TOPIC"])["Subscriptions"]:
+        sns.unsubscribe(SubscriptionArn=s["SubscriptionArn"])  # the email's unsubscribe link
+    post({**BODY, "destination_code": "ETW", "transfer_profile": "FAST"}, who="arn:aws:iam::111122223333:user/other")
+    assert len(sns.list_subscriptions_by_topic(TopicArn=os.environ["TOPIC"])["Subscriptions"]) == 1
+
+
+def test_one_broken_journey_does_not_stop_the_others(aws):
+    good = json.loads(post(BODY)["body"])["journey_id"]
+    aws.put_item(Item=store.to_item({**store.journey_key("bad"), "id": "bad", "gsi1pk": "ACTIVE", "gsi1sk": "x", "version": 0,
+                                     "leg1": {"train_no": "99999", "journey_date": DATE}}))
+    out = ingest.handler({"advance_min": 5, "tick_id": "t-x"}, CTX)
+    with pytest.raises(RuntimeError):
+        evaluate.handler({"detail": {"as_of_ts": out["as_of_ts"]}}, CTX)
+    assert "last_eval_ts" in aws.get_item(Key=store.journey_key(good))["Item"]

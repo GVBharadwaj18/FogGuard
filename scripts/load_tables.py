@@ -32,10 +32,12 @@ def items(world, params):
     """Yield every item to load (plain Python; converted with store.to_item when written)."""
     first_date, clock_ts, end_ts = replay_window(params)
     names = pd.read_parquet(ROOT / "data" / "processed" / "stations.parquet").set_index("station_code").name.to_dict()
+    td = pd.read_csv(ROOT / "data" / "raw" / "train_details.csv", dtype={"train_no": str}, usecols=["train_no", "train_name"])
+    train_names = td.assign(train_no=td.train_no.str.zfill(5)).drop_duplicates("train_no").set_index("train_no").train_name.to_dict()
     nan = lambda v: None if v is None or (isinstance(v, float) and np.isnan(v)) else v
     for tr, t in world.trains.items():
         prior = world.priors.get(tr, world.priors_type.get(t["type_code"], (0.0, 10.0, 60.0)))
-        yield {**store.train_key(tr), "train_no": tr, "type_code": t["type_code"], "last_station_no": t["last_station_no"],
+        yield {**store.train_key(tr), "train_no": tr, "name": train_names.get(tr), "type_code": t["type_code"], "last_station_no": t["last_station_no"],
                "hub_sn": t["hub_sn"], "cnb_arr_min": nan(t["cnb_arr_min"]), "cnb_dep_min": nan(t["cnb_dep_min"]),
                "prior": list(prior),
                "stops": {sn: {**s, "name": names.get(s["code"], s["code"])} for sn, s in t["stops"].items()}}
@@ -46,7 +48,9 @@ def items(world, params):
                "holiday_window": r["holiday_window"], "recent_delay": r["recent_delay"], "sched_load": r["sched_load"],
                "reports": {}}
     cells = sorted(world.cells, key=world.cells.get)
-    for h in range(clock_ts - 4 * 86400, end_ts + 3600, 3600):  # lead-in runs can start up to 3 days earlier
+    # whole UTC hours, as in the data and as EvaluateFn looks them up (the clock starts at IST midnight = :30 UTC)
+    for h in range((clock_ts - 4 * 86400) // 3600 * 3600, end_ts + 3600, 3600):  # lead-in runs can start 3 days earlier
+        assert h % 3600 == 0 and (h - world.h0) % 3600 == 0
         k = (h - world.h0) // 3600
         if 0 <= k < world.grid.shape[1]:
             yield {**store.weather_key(h), "cells": {c: [nan(float(v)) for v in world.grid[i, k]] for i, c in enumerate(cells)}}

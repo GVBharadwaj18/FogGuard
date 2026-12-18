@@ -7,6 +7,7 @@ import json
 import math
 import os
 import pathlib
+import traceback
 
 import boto3
 from boto3.dynamodb.conditions import Attr, Key
@@ -22,6 +23,7 @@ PARAMS = json.loads((ROOT / "config" / "params.json").read_text())
 MODEL = load_model(ROOT / "model")
 IST = dt.timezone(dt.timedelta(hours=5, minutes=30))
 WX_COLS = ["vis_m", "fog_hours_12h", "temp_c", "rh_pct", "wind_kmh", "precip_3h"]
+HISTORY = 72  # ticks of p_miss kept on the journey (6 h at 5 min), contract C3
 POLICY_KEYS = ["state", "risk_streak", "clear_streak", "missed_streak", "last_notified_ts", "end_reason"]
 _trains = {}  # SCHED items, loaded once per container
 
@@ -132,23 +134,34 @@ def weather_lines(tick, t1, run1):
     return ["Weather: clear on its route (no fog)."]
 
 
+# SNS email is plain text with an ASCII subject: a coloured dot in the body shows severity, the subject gets a tag
+BADGE = {"AT_RISK": ("\U0001F7E0", "CONNECTION AT RISK"), "RECOVERED": ("\U0001F7E2", "CONNECTION SAFE AGAIN"),
+         "MISSED": ("\U0001F534", "MISSED CONNECTION")}
+
+
 def message(kind, j, tick, a, plan_b):
     t1 = tick.trains[j["leg1"]["train_no"]]
     run1 = tick.run(j["leg1"]["train_no"], j["leg1"]["journey_date"])
-    q = a["leg1_delay_q"]
-    late = f"Train {j['leg1']['train_no']} is expected ~{q[1]:.0f} min late at Kanpur Central (range {q[0]:.0f}–{q[2]:.0f})."
-    dep = hhmm(tick.leg(j["leg2"]["train_no"], j["leg2"]["journey_date"])["sched_dep_ts"])
-    head = {"AT_RISK": f"your {dep} change to train {j['leg2']['train_no']} at Kanpur Central is at risk "
-                       f"({a['p_miss']:.0%} chance of missing it).",
-            "RECOVERED": f"your {dep} change to train {j['leg2']['train_no']} at Kanpur Central looks safe again "
-                         f"({a['p_miss']:.0%} chance of missing it).",
-            "MISSED": f"you will most likely miss train {j['leg2']['train_no']} ({dep}) at Kanpur Central."}[kind]
-    lines = [f"Fog Mode: {head}", late] + weather_lines(tick, t1, run1)
+    q, t2 = a["leg1_delay_q"], j["leg2"]["train_no"]
+    dep = hhmm(tick.leg(t2, j["leg2"]["journey_date"])["sched_dep_ts"])
+    dot, title = BADGE[kind]
+    head = {"AT_RISK": f"Your {dep} change to train {t2} at Kanpur Central is at risk.",
+            "RECOVERED": f"Your {dep} change to train {t2} at Kanpur Central looks safe again.",
+            "MISSED": f"You will most likely miss train {t2} ({dep}) at Kanpur Central."}[kind]
+    wx = weather_lines(tick, t1, run1)[0]
+    lines = [f"{dot} {title}", head, "",
+             f"Chance of missing it: {a['p_miss']:.0%}",
+             f"Train {j['leg1']['train_no']}: ~{q[1]:.0f} min late at Kanpur Central (likely {q[0]:.0f}\u2013{q[2]:.0f} min)",
+             wx]
     if kind != "RECOVERED":
-        lines.append(f"Plan B: train {plan_b['train_no']} departs {hhmm(plan_b['sched_dep_ts'])}, {plan_b['p_make']:.0%} catchable."
-                     if plan_b else "Plan B: no reliable later train within 6 hours.")
-    lines.append(f"(Replay time {dt.datetime.fromtimestamp(tick.as_of, IST):%d %b %H:%M} IST.)")
-    return f"Fog Mode: {kind.replace('_', ' ').title()}", "\n".join(lines)
+        lines.append(f"Plan B: train {plan_b['train_no']} departs {hhmm(plan_b['sched_dep_ts'])}, {plan_b['p_make']:.0%} catchable"
+                     if plan_b else "Plan B: no reliable later train within 6 hours")
+    lines += ["", f"Replay time: {dt.datetime.fromtimestamp(tick.as_of, IST):%d %b %H:%M} IST"]
+    subject = {"AT_RISK": f"[AT RISK] Fog Mode: {a['p_miss']:.0%} chance to miss train {t2} at Kanpur Central",
+               "RECOVERED": f"[SAFE AGAIN] Fog Mode: train {t2} at Kanpur Central",
+               "MISSED": f"[MISSED] Fog Mode: you will likely miss train {t2} at Kanpur Central"}[kind]
+    assert subject.isascii(), subject  # SNS refuses a non-ASCII subject
+    return subject, "\n".join(lines)
 
 
 def evaluate(tick, j):
@@ -160,7 +173,11 @@ def evaluate(tick, j):
     plan_b = j.get("plan_b")
     if kind in ("AT_RISK", "MISSED"):  # plan B only when emailing, as in the backtest
         plan_b = assess(l1, l2, d1, d2, j["profile"], tick.as_of, PARAMS, tick.candidates(l2, j["dest"]))["plan_b"]
-    new = {**j, **st, "last_p_miss": a["p_miss"], "plan_b": plan_b, "last_eval_ts": tick.as_of, "version": j["version"] + 1}
+    q = lambda d: list(d[1:]) if d[0] == "q" else [d[1]] * 3
+    history = (j.get("p_miss_history") or [])[-(HISTORY - 1):] + [[tick.as_of, a["p_miss"]]]  # for the status page
+    new = {**j, **st, "last_p_miss": a["p_miss"], "plan_b": plan_b, "last_eval_ts": tick.as_of, "version": j["version"] + 1,
+           "leg1_q": q(d1), "leg2_q": q(d2), "leg1_reported": d1[0] == "fixed", "leg2_reported": d2[0] == "fixed",
+           "p_miss_history": history}
     if st["state"] == "ENDED":
         new.pop("gsi1pk", None)  # leaves the active-journeys index
     note = None
@@ -185,13 +202,18 @@ def handler(event, context):
         if "LastEvaluatedKey" not in page:
             break
         kw["ExclusiveStartKey"] = page["LastEvaluatedKey"]
-    done = {"evaluated": 0, "emails": 0, "skipped": 0}
+    done = {"evaluated": 0, "emails": 0, "skipped": 0, "failed": 0}
     for raw in journeys:
         j = store.from_item(raw)
         if j.get("last_eval_ts") is not None and j["last_eval_ts"] >= as_of:
             done["skipped"] += 1  # a repeated or late tick
             continue
-        new, note = evaluate(tick, j)
+        try:
+            new, note = evaluate(tick, j)
+        except Exception:  # one bad journey must not stop the others; the error is raised after the loop
+            traceback.print_exc()
+            done["failed"] += 1
+            continue
         # table.meta.client serializes plain Python values itself (as the Table methods do)
         ops = [{"Put": {"TableName": table.name, "Item": store.to_item(new),
                         "ConditionExpression": "version = :v AND (attribute_not_exists(last_eval_ts) OR last_eval_ts < :t)",
@@ -205,4 +227,6 @@ def handler(event, context):
             continue
         done["evaluated"] += 1
         done["emails"] += bool(note)
+    if done["failed"]:  # Lambda error -> alarm and retry; the retry skips journeys already evaluated
+        raise RuntimeError(f"tick {as_of}: {done}")
     return done

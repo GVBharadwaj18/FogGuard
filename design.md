@@ -29,9 +29,12 @@ Everything below is decided. All data is downloaded and checked (18 Dec 2026); t
 | Patchy updates (the brief's "hard part") | Two model inputs learned from real gaps in the data: minutes since the train's last report, and minutes it is overdue at its next stop |
 | Transfer time at CNB (the brief's "variable platform-change time") | A range, not a fixed number: lognormal, median 8 min, 90th percentile 15 min, scaled by passenger profile. This is a stated assumption, because no transfer-time data exists |
 | App data | Replay of the test period |
-| Alerts | Email through SNS (no SMS) |
-| Deployment | AWS SAM, Python 3.13 Lambdas |
-| Local tools | Python 3.13, pandas, pyarrow, scikit-learn, lightgbm, requests, kaggle CLI, matplotlib, pytest |
+| Platform | **AWS only.** Every running part of the project is an AWS service: Lambda, DynamoDB, S3, EventBridge (bus, rule, Scheduler), SNS, SQS, Cognito identity pool, CloudWatch, CloudFront, CloudFormation via AWS SAM. No other hosting, auth, email or database service |
+| Alerts | Email through Amazon SNS (no SMS) |
+| Deployment | AWS SAM (one stack), Python 3.13 Lambdas, region ap-south-1 |
+| Frontend | Static single-page app in a private S3 bucket behind CloudFront (same SAM stack). The browser gets guest credentials from the Cognito identity pool and signs API calls with the **AWS SDK for JavaScript v3**. No third-party hosting or auth |
+| Data storage | Raw inputs and the processed tables are kept in a private S3 bucket (`data/` stays out of git). The external data sources below are read **once, offline**, to build the dataset; the running app never calls them |
+| Offline build tools | Python 3.13, pandas, pyarrow, scikit-learn, lightgbm, requests, matplotlib, pytest (open-source libraries run on a developer machine or Amazon SageMaker; not services) |
 
 ---
 

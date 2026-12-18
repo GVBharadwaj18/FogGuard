@@ -42,24 +42,25 @@ def items(table, jid, prefix):
 def register(url, table, sc, email):
     body = {k: sc[k] for k in ("journey_date", "leg1_train_no", "leg2_train_no", "destination_code", "transfer_profile")}
     code, res = call(url, "POST", "/journeys", {**body, "email": email})
-    if code == 200:  # registered by an earlier run: start from a clean copy
+    if code == 200 and "journey_id" in res:  # registered by an earlier run: start from a clean copy
         with table.batch_writer() as bw:
-            for it in items(table, res["id"], ""):
+            for it in items(table, res["journey_id"], ""):
                 bw.delete_item(Key={"pk": it["pk"], "sk": it["sk"]})
         code, res = call(url, "POST", "/journeys", {**body, "email": email})
     if code != 201:
         raise RuntimeError(f"register failed: {code} {res}")
     if res["leg2_journey_date"] != sc["leg2_journey_date"]:
         raise RuntimeError(f"the API picked leg 2 on {res['leg2_journey_date']}, the scenario has {sc['leg2_journey_date']}")
-    return res["id"]
+    return res["journey_id"]
 
 
 def run(name, sc, email, check, lam, table, fns, url):
     print(f"\n{name}: train {sc['leg1_train_no']} -> {sc['leg2_train_no']} at Kanpur Central on {sc['journey_date']}, "
           f"expected {sc['expected_emails'] or 'no email'} then {sc['expected_end']}")
-    jid = register(url, table, sc, email)
     t0, n = time.time(), 0
-    out = invoke(lam, fns["ingest"], {"set_clock": sc["start"], "tick_id": f"{name}-{jid}-{t0}"})
+    # clock first: the API refuses a journey whose leg 2 has already left at the replay time
+    out = invoke(lam, fns["ingest"], {"set_clock": sc["start"], "tick_id": f"{name}-{t0}"})
+    jid = register(url, table, sc, email)
     while True:
         invoke(lam, fns["evaluate"], {"detail": {"as_of_ts": out["as_of_ts"]}})
         j = store.from_item(table.get_item(Key=store.journey_key(jid))["Item"])

@@ -13,12 +13,13 @@ Contract C3 fixes the API's JSON. Build the whole UI against **mock JSON files**
 
 | # | Task | Done when |
 |---|---|---|
-| 1 | **Set up `frontend/`**: Vite + React (or plain HTML/JS if the team prefers; keep it to one page). A mock mode reads `frontend/mock/*.json` | `npm run dev` shows the mock journeys |
+| 1 | **Set up `frontend/`**: one static page (Vite + React, or plain HTML/JS; these are open-source build libraries, the output is static files). A mock mode reads `frontend/mock/*.json`. **AWS only:** no third-party hosting, auth, analytics, maps or fonts from other services | `npm run dev` shows the mock journeys |
 | 2 | **`frontend/public/trains.json`**: a small script (`frontend/scripts/export_trains.py`) reads `data/processed/routes.parquet` and `stops.parquet` and writes, per scope train: number, name, type, CNB scheduled arrival/departure, stops after CNB, and the days it runs. Only codes and names, no delay data (no licence) | The file loads in the form |
-| 3 | **Register form**: date (19 Jan – 7 Feb 2026, the replay period), leg 1 train (trains arriving at CNB), leg 2 train (trains leaving CNB 15 min – 6 h later), destination (stops after CNB on leg 2), email. Filter each dropdown from the previous choice; show the change time and slack | Invalid choices can't be submitted; the API's 400 messages are shown next to the field |
+| 3 | **Register form**: date (19 Jan – 7 Feb 2026, the replay period; the API refuses journeys whose leg 2 has already left at the current replay time), leg 1 train (trains arriving at CNB), leg 2 train (trains leaving CNB 10 min – 6 h later), destination (stops after CNB on leg 2), email. Filter each dropdown from the previous choice; show the change time and slack | Invalid choices can't be submitted; the API's 400 messages are shown next to the field |
 | 4 | **Journey status page**: state badge (OK / AT RISK / ENDED with reason), `p_miss` as a big percentage plus a line chart of `p_miss_history` with the 0.50 alert line, both trains' predicted delay at CNB as q50 with the q10–q90 range, plan B card, list of emails sent, "as of" replay time. Poll every 10 s | Renders all 3 mock scenarios correctly |
-| 5 | **Real API**: sign requests with SigV4 using temporary credentials from the Cognito identity pool (`@aws-sdk/credential-providers` + `@aws-sdk/signature-v4`, or `aws4fetch`). Send `x-fogguard-owner` (contract C3) on every call. Keep the owner key and journey ids in `localStorage`; losing the key loses access to those journeys | Works against Member 3's deployed stack |
+| 5 | **Real API**: sign requests with SigV4 using the **AWS SDK for JavaScript v3**: `fromCognitoIdentityPool` (`@aws-sdk/credential-providers`) for guest credentials and `SignatureV4` (`@smithy/signature-v4`, part of the SDK) with `Sha256` from `@aws-crypto/sha256-js`; service `lambda`, region `ap-south-1`. Send `x-fogguard-owner` (contract C3) on every call. Keep the owner key and journey ids in `localStorage`; losing the key loses access to those journeys | Works against Member 3's deployed stack |
 | 6 | **Demo driver** (done by Member 3): `python eval/pick_demo.py` writes `build/demo_scenarios.json`; `python scripts/replay_fast.py --email <you> [--only S3] [--assert]` registers each scenario's journey and replays it (about 1 min each). Present it | S1, S2 and S3 pass twice in a row (verified on the deployed stack) |
+| 6b | **Deploy the frontend to AWS**: `npm run build`, then `aws s3 sync frontend/dist s3://<FrontendBucket> --delete` and a CloudFront invalidation (Member 3 adds the bucket and distribution, task 11). Put the API URL, identity pool id and region in the built config | The app works from `FrontendUrl` |
 | 7 | **Demo**: script for a 5-minute run (register S3 → fast replay → AT_RISK email arrives with plan B → MISSED), with a backup screen recording | Dry run done with the whole team |
 | 8 | **README and limitations**: setup, data sources and licences (design.md §2), the test-set results from Member 1 and Member 2, and design.md §10's limitations in plain words. Move the data-validation summary in from [DATA_VALIDATION.md](../DATA_VALIDATION.md) | Reviewed by all members |
 
@@ -35,6 +36,6 @@ Contract C3 fixes the API's JSON. Build the whole UI against **mock JSON files**
 
 ## You receive / hand over
 
-- **From Member 3:** API URL, identity pool id, region; a working CLI.
+- **From Member 3:** API URL, identity pool id, region, frontend bucket and `FrontendUrl`; a working CLI.
 - **From Member 2:** demo scenarios (`pick_demo.py` output) and backtest numbers.
 - **From Member 1:** model results and charts for the README.

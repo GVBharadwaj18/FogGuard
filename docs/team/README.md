@@ -63,34 +63,44 @@ Member 2 may refine these signatures but must update this file and tell Member 3
 
 ### C3. HTTP API: Member 3 → Member 4
 
-JourneyApiFn Function URL, AWS_IAM auth: the browser signs every request (SigV4, service `lambda`, region `ap-south-1`) with temporary guest credentials from the Cognito identity pool (stack output `IdentityPoolId`). **The browser must also send `x-fogguard-owner: <key>`** on every call: a random key it creates once (32–128 of `A-Za-z0-9_-`, e.g. 24 random bytes base64url) and keeps in `localStorage`. Function URLs don't pass the Cognito identity on, so this key is what keeps one visitor's journeys apart from another's; a guest call without it gets 401. CORS allows the stack parameter `AllowedOrigin` (default `http://localhost:5173`). All times are ISO 8601 in IST.
+JourneyApiFn Function URL, AWS_IAM auth: the browser signs every request (SigV4, service `lambda`, region `ap-south-1`) with temporary guest credentials from the Cognito identity pool (stack output `IdentityPoolId`). **The browser must also send `x-fogguard-owner: <key>`** on every call: a random key it creates once (32–128 of `A-Za-z0-9_-`, e.g. 24 random bytes base64url) and keeps in `localStorage`. Function URLs don't pass the Cognito identity on, so this key is what keeps one visitor's journeys apart from another's; a guest call without it gets 401. CORS allows the stack parameter `AllowedOrigin`: `http://localhost:5173` while developing, the CloudFront `FrontendUrl` once hosted. All times are ISO 8601 in IST.
 
 `POST /journeys`
 ```json
-{"email": "a@b.com", "journey_date": "2026-01-24",
- "leg1_train_no": "12301", "leg2_train_no": "12555", "destination_code": "GKP"}
+{"email": "a@b.com", "journey_date": "2026-01-19", "leg1_train_no": "14117", "leg2_train_no": "12368",
+ "destination_code": "DDU", "transfer_profile": "STANDARD"}
 ```
-→ `201 {"journey_id": "j-..."}`; `200` with the same id on a repeat. `400 {"error": "<field>: <reason>"}` on bad input: unknown train, not in scope, doesn't run that date, destination not after CNB, slack not 15 min – 6 h.
+- `201 {"journey_id": "41d4d316cf052a5c", "leg2_journey_date": "2026-01-19", "email": "pending | confirmed"}`.
+  `"pending"`: tell the user to click the link in AWS's "Subscription Confirmation" email, or no alert arrives.
+- `200` with the same `journey_id` and `"note": "journey already registered"` on a repeat. A **cancelled** journey can be registered again (`201`, a fresh copy).
+- `400 {"error": "<reason>"}`: missing or wrong-type field, bad email, unknown `transfer_profile` (FAST / STANDARD / STEP_FREE, default STANDARD), train not in scope, the two trains the same, destination not after CNB on leg 2, leg 1 doesn't run that date, no leg-2 run leaving CNB 10 min – 6 h after leg 1 arrives, or **leg 2 has already left at the current replay time**.
+- `401`: unsigned, or a guest without a valid `x-fogguard-owner`. `429`: the daily cap on new email addresses (50) is reached.
 
-`GET /journeys/{id}` → `200`
+`GET /journeys/{id}` → `200` (a real response, trimmed):
 ```json
 {
-  "journey_id": "j-...", "state": "OK | AT_RISK | ENDED", "end_reason": null,
-  "as_of": "2026-01-24T17:05:00+05:30", "journey_date": "2026-01-24",
-  "leg1": {"train_no": "12301", "name": "...", "sched_cnb": "2026-01-24T17:40:00+05:30",
-           "reported_at_cnb": false, "delay_min": {"q10": 20, "q50": 45, "q90": 80}},
-  "leg2": {"train_no": "12555", "name": "...", "sched_cnb": "2026-01-24T18:40:00+05:30",
-           "reported_at_cnb": false, "delay_min": {"q10": 0, "q50": 5, "q90": 25}},
-  "p_miss": 0.68,
-  "p_miss_history": [{"as_of": "...", "p_miss": 0.41}],
-  "plan_b": {"train_no": "15003", "name": "...", "sched_cnb_dep": "...", "p_make": 0.91},
-  "notifications": [{"kind": "AT_RISK", "created_at": "...", "status": "SENT"}]
+  "journey_id": "41d4d316cf052a5c", "state": "ENDED", "end_reason": "MISSED",
+  "as_of": "2026-01-19T19:15:00+05:30", "journey_date": "2026-01-19",
+  "destination_code": "DDU", "transfer_profile": "STANDARD",
+  "leg1": {"train_no": "14117", "journey_date": "2026-01-19", "name": "KALINDI EXPRESS",
+           "sched_cnb": "2026-01-19T18:15:00+05:30", "reported_at_cnb": false,
+           "delay_min": {"q10": 61.6, "q50": 72.7, "q90": 93.8}},
+  "leg2": {"train_no": "12368", "journey_date": "2026-01-19", "name": "VIKRAMSHILA EXP",
+           "sched_cnb": "2026-01-19T18:30:00+05:30", "reported_at_cnb": true,
+           "delay_min": {"q10": 45, "q50": 45, "q90": 45}},
+  "p_miss": 1.0,
+  "p_miss_history": [{"as_of": "2026-01-19T13:20:00+05:30", "p_miss": 0.812}],
+  "plan_b": {"train_no": "12424", "name": "DBRT RAJDHANI", "sched_cnb_dep": "2026-01-19T21:07:00+05:30", "p_make": 1.0},
+  "notifications": [{"kind": "AT_RISK", "created_at": "2026-01-19T12:20:00+05:30", "status": "SENT"},
+                    {"kind": "MISSED", "created_at": "2026-01-19T19:15:00+05:30", "status": "SENT"}],
+  "email": "pending | confirmed | unsubscribed"
 }
 ```
-- `end_reason` is one of `CONNECTED`, `MISSED` or `EXPIRED` once `state` is `ENDED`.
-- `plan_b` may be `null`.
-- `p_miss_history` holds at most the last 72 ticks (6 h).
+- `state`: `OK`, `AT_RISK` or `ENDED`; `end_reason` (once ENDED): `CONNECTED`, `MISSED`, `EXPIRED` or `CANCELLED`.
+- `leg1.sched_cnb` is the scheduled **arrival** at CNB, `leg2.sched_cnb` the scheduled **departure**. `delay_min` is the predicted delay at CNB; when `reported_at_cnb` is true the train has reported there and the three numbers are equal (the actual delay). `delay_min`, `p_miss` and `as_of` are `null` until the first evaluation.
+- `p_miss_history` holds at most the last 72 ticks (6 replay hours), oldest first. `plan_b` may be `null`. `notifications.created_at` is the replay time.
+- `404` for an unknown id **or another owner's journey** (the same answer, on purpose).
 
-`DELETE /journeys/{id}` → `204`.
+`DELETE /journeys/{id}` → `204` (no body). A journey that has already ended keeps its real `end_reason`.
 
 Trains for the form's dropdowns come from a static file, not the API: `frontend/public/trains.json`, made by Member 4 from `routes.parquet`.

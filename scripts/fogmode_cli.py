@@ -29,7 +29,7 @@ def call(url, method, path, body=None):
     r = urllib.request.Request(req.url, data=data, method=method, headers=dict(req.headers))
     try:
         with urllib.request.urlopen(r) as resp:
-            return resp.status, json.loads(resp.read())
+            return resp.status, json.loads(resp.read() or b"{}")
     except urllib.error.HTTPError as e:
         return e.code, json.loads(e.read() or b"{}")
 
