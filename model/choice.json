@@ -1,0 +1,78 @@
+{
+  "shipped": "LGBM-V2",
+  "lgbm_star": "LGBM-V2",
+  "weather_kept": 1.0,
+  "ridge_alpha": 0.1,
+  "features": [
+    "delay_i",
+    "is_origin_obs",
+    "delay_trend",
+    "stops_ahead",
+    "dist_ahead_km",
+    "sched_run_min",
+    "sched_min_per_km",
+    "j_is_final",
+    "type_code",
+    "hour_ist",
+    "day_of_week",
+    "holiday_window",
+    "recent_delay_j",
+    "mins_since_report",
+    "overdue_min",
+    "network_delay_60m",
+    "sched_load_j",
+    "vis_i",
+    "fog_hours_12h_i",
+    "min_vis_ahead",
+    "temp_i",
+    "rh_i",
+    "wind_i",
+    "precip_3h_i"
+  ],
+  "type_code_categories": [
+    "EXP-TRAINS",
+    "PRM-TRAINS",
+    "RAJ-TRAINS",
+    "SF-TRAINS",
+    "SHT-TRAINS"
+  ],
+  "val_mae": {
+    "B0 persistence": 46.58991400497476,
+    "B1 historical quantiles": 41.87595996459319,
+    "Ridge": 47.44491200648719,
+    "LGBM-V1": 37.34261367062344,
+    "LGBM-V2": 36.80924513996628
+  },
+  "val_fog_mae": {
+    "LGBM-V1": 38.22819912445463,
+    "LGBM-V2": 37.028245473263205
+  },
+  "compared": {
+    "B0 persistence": {
+      "val_mae": 46.58991400497476,
+      "test_mae": 36.20932999686639
+    },
+    "B1 historical quantiles": {
+      "val_mae": 41.87595996459319,
+      "test_mae": 31.528004977451598
+    },
+    "LightGBM": {
+      "val_mae": 36.80924513996628,
+      "test_mae": 30.888834011522604
+    },
+    "XGBoost": {
+      "val_mae": 36.78352461268529,
+      "test_mae": 30.82968669891953
+    },
+    "CatBoost": {
+      "val_mae": 37.03270819164948,
+      "test_mae": 30.915498187717024
+    },
+    "Random Forest": {
+      "val_mae": 42.9095902267921,
+      "test_mae": 32.26469354506574
+    }
+  },
+  "best_model": "LGBM-V2",
+  "comparison_winner_raw": "XGBoost"
+}
