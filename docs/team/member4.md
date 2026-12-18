@@ -1,0 +1,40 @@
+# Member 4: frontend, demo and final documentation
+
+**Goal:** what people see. A small web app where a passenger registers a two-train journey through Kanpur Central (CNB) and watches its risk live. Then a demo that runs the three scenarios reliably, and a README with the real results.
+
+**You own:** `frontend/` (new), `scripts/replay_fast.py`, the README's results and limitations, and the demo script/slides.
+**Read first:** design.md §1, §7 (what the app does), §10 (limitations), contract C3 in [README.md](README.md).
+
+## Start today, without the backend
+
+Contract C3 fixes the API's JSON. Build the whole UI against **mock JSON files** for the three scenarios (connected, at risk then recovered, missed with plan B), then switch to the real API when Member 3 deploys it. Only the API base URL and the signing change.
+
+## Tasks, in order
+
+| # | Task | Done when |
+|---|---|---|
+| 1 | **Set up `frontend/`**: Vite + React (or plain HTML/JS if the team prefers; keep it to one page). A mock mode reads `frontend/mock/*.json` | `npm run dev` shows the mock journeys |
+| 2 | **`frontend/public/trains.json`**: a small script (`frontend/scripts/export_trains.py`) reads `data/processed/routes.parquet` and `stops.parquet` and writes, per scope train: number, name, type, CNB scheduled arrival/departure, stops after CNB, and the days it runs. Only codes and names, no delay data (no licence) | The file loads in the form |
+| 3 | **Register form**: date (19 Jan – 7 Feb 2026, the replay period), leg 1 train (trains arriving at CNB), leg 2 train (trains leaving CNB 15 min – 6 h later), destination (stops after CNB on leg 2), email. Filter each dropdown from the previous choice; show the change time and slack | Invalid choices can't be submitted; the API's 400 messages are shown next to the field |
+| 4 | **Journey status page**: state badge (OK / AT RISK / ENDED with reason), `p_miss` as a big percentage plus a line chart of `p_miss_history` with the 0.50 alert line, both trains' predicted delay at CNB as q50 with the q10–q90 range, plan B card, list of emails sent, "as of" replay time. Poll every 10 s | Renders all 3 mock scenarios correctly |
+| 5 | **Real API**: sign requests with SigV4 using temporary credentials from the Cognito identity pool (`@aws-sdk/credential-providers` + `@aws-sdk/signature-v4`, or `aws4fetch`). Keep journey ids in `localStorage` | Works against Member 3's deployed stack |
+| 6 | **`scripts/replay_fast.py`**: drive IngestFn for the demo: `--start <ISO>` jumps the clock, `--speed` sends `advance_min` ticks quickly, `--assert <scenario.json>` checks that a journey's email sequence matches the expected one | S1, S2 and S3 (from Member 2's `pick_demo.py`) pass **twice in a row** |
+| 7 | **Demo**: script for a 5-minute run (register S3 → fast replay → AT_RISK email arrives with plan B → MISSED), with a backup screen recording | Dry run done with the whole team |
+| 8 | **README and limitations**: setup, data sources and licences (design.md §2), the test-set results from Member 1 and Member 2, and design.md §10's limitations in plain words. Move the data-validation summary in from [DATA_VALIDATION.md](../DATA_VALIDATION.md) | Reviewed by all members |
+
+## Edge cases you must handle
+
+- **Accessibility:** every input has a label; state is shown in text, not only colour (e.g. "AT RISK" plus colour); the chart has a text summary ("68% chance of missing, up from 41% an hour ago"); everything works with the keyboard.
+- **Times:** show IST ("17:40 IST") everywhere. The API sends ISO times with +05:30; don't let the browser convert them to the viewer's timezone.
+- **No plan B** (`plan_b: null`): say "No reliable later train within 6 hours".
+- **Leg 1 already reported at CNB:** show the actual delay, not a range.
+- **Ended journeys:** stop polling and show the final reason.
+- **API errors and slow responses:** show a clear message and keep the last good data on screen; never a blank page.
+- **Unconfirmed email:** remind the user to confirm the SNS subscription email, or no alerts will arrive.
+- **Don't put AWS keys in the frontend.** Only the Cognito identity pool id is public, and its role can do one thing.
+
+## You receive / hand over
+
+- **From Member 3:** API URL, identity pool id, region; a working CLI.
+- **From Member 2:** demo scenarios (`pick_demo.py` output) and backtest numbers.
+- **From Member 1:** model results and charts for the README.

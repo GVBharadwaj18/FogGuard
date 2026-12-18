@@ -5,7 +5,7 @@ Train delay prediction and connection-risk alerts for Indian Railways, built for
 1. **Delay predictor (ML).** Given a train's latest reported delay at one station, it predicts the arrival delay at a later station, with a likely range (10th–90th percentile). It learns from one year of real recorded data (Feb 2025 – Feb 2026).
 2. **Fog Mode app (AWS).** A passenger registers a two-train journey that changes at **Kanpur Central (CNB)**. The app emails an alert when the connection is at risk, plus the next train that can still be caught. It runs on Amazon EventBridge, AWS Lambda, Amazon DynamoDB and Amazon SNS, replaying real recorded data from 19 Jan – 7 Feb 2026, a period the model never trains on.
 
-**The full implementation plan is [design.md](design.md).** Every decision, dataset, input, threshold and phase is there, along with the data checks already run.
+**The full implementation plan is [design.md](design.md).** Every decision, dataset, input, threshold and phase is there, along with the data checks already run. Data checks are in [docs/DATA_VALIDATION.md](docs/DATA_VALIDATION.md), and who builds what is in [docs/team/](docs/team/README.md) (member1–4 and the contracts between them).
 
 > This repo replaced an earlier version on 18 Dec 2026 (different datasets, 16 stations, GTFS-style design). That version is still in the git history at commit `0f67bc5`.
 
@@ -13,16 +13,16 @@ Train delay prediction and connection-risk alerts for Indian Railways, built for
 
 | Phase | What | Status |
 |---|---|---|
-| 1 | Setup, download, data checks | Mostly done: data downloaded and checked, config files written. `pipeline/check_raw.py` still to write |
-| 2 | Data preparation | Not started |
+| 1 | Setup, download, data checks | Done: `pipeline/check_raw.py` passes every check |
+| 2 | Data preparation | Done: `prepare.py`, `fetch_weather.py`; `tests/test_data.py` passes |
 | 3 | Exploratory analysis | Not started |
-| 4 | Training rows and features | Not started |
+| 4 | Training rows and features | Done: `build_rows.py`, 1.05M rows with 41 candidate inputs (design.md §5.3); `tests/test_leakage.py` passes. Preview: the recommended inputs beat the plain design inputs by 13% (§6.5) |
 | 5 | Models and evaluation | Not started |
 | 6 | Risk, alert policy, backtest | Not started |
 | 7 | AWS app | Not started |
 | 8 | Demo, tests, documentation | Not started |
 
-Every file in the repo exists as a stub. Each stub's first line names its phase and the design.md section it implements; unfinished functions raise `NotImplementedError("Phase N")`.
+Phases 1, 2 and 4 are implemented; everything else is a stub. Each stub's first line names its phase and the design.md section it implements; unfinished functions raise `NotImplementedError("Phase N")`.
 
 ## Data (not in this repo)
 
@@ -42,11 +42,16 @@ These are in the repo, under `config/`:
 ## Setup
 
 ```bash
-python --version            # 3.13
+python --version                 # 3.13 planned; the pipeline also runs on 3.10+
 pip install -r requirements.txt
-python pipeline/check_raw.py   # Phase 1: re-checks data/raw and writes reports/data_card.md
-pytest                       # stubs are skipped until their phase
+python pipeline/check_raw.py     # Phase 1: checks data/raw, converts the delay CSV to parquet (~20 s)
+python pipeline/prepare.py       # Phase 2: stops.parquet, stations.parquet (~2 min)
+python pipeline/fetch_weather.py # Phase 2: Open-Meteo, cached per cell (~15 min the first time)
+python pipeline/build_rows.py    # Phase 4: rows_{train,val,test}.parquet (~40 s)
+python -m pytest                 # data and leakage tests; later-phase stubs are skipped
 ```
+
+Every count and everything dropped is written to `reports/data_card.md`.
 
 The AWS SAM CLI is needed only from Phase 7.
 

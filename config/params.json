@@ -11,7 +11,8 @@
   },
   "clean": {
     "delay_min": -120,
-    "delay_max": 1440
+    "delay_max": 1440,
+    "last_stop_jump_max": 300
   },
   "split": {
     "train": [
@@ -31,7 +32,8 @@
     "recent_from_days": 10,
     "recent_to_days": 4,
     "holiday_window_days": 2,
-    "extra_targets_per_obs": 2
+    "extra_targets_per_obs": 2,
+    "network_lookback_min": 120
   },
   "fog_proxy": {
     "rh_min": 95,
