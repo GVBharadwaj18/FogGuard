@@ -29,6 +29,9 @@ def handler(event, context):
                 ExpressionAttributeValues={":s": "SENDING", ":now": now}, ReturnValues="ALL_NEW")["Attributes"]
         except table.meta.client.exceptions.ConditionalCheckFailedException:
             continue  # already sent, or another invocation is sending it
+        if not item.get("email_hash"):  # registered without an email: the alert shows on the status page only
+            table.update_item(Key=key, UpdateExpression="SET delivery_status = :s", ExpressionAttributeValues={":s": "NO_EMAIL"})
+            continue
         try:
             sns.publish(TopicArn=os.environ["TOPIC"], Subject=item["subject"][:100], Message=item["message"],
                         MessageAttributes={"email_hash": {"DataType": "String", "StringValue": item["email_hash"]}})

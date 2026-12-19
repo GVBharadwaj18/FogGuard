@@ -238,6 +238,9 @@ def test_get_matches_contract_c3(aws):
     assert set(v["leg1"]["delay_min"]) == {"q10", "q50", "q90"} and v["leg1"]["reported_at_cnb"] is False  # ended MISSED before 12001 reached CNB
     assert 0 < len(v["p_miss_history"]) <= 72 and v["notifications"][-1] == {**v["notifications"][-1], "kind": "MISSED"}
     assert v["plan_b"]["train_no"] == "12003" and v["plan_b"]["sched_cnb_dep"].endswith("+05:30")
+    assert [a["train_no"] for a in v["alternatives"]] == ["12003"]  # the only later train to ETW in the fixture
+    assert v["alternatives"][0]["sched_dest"] == dt.datetime.fromtimestamp(MID + 500 * 60, IST).isoformat()  # ETW at 500 min
+    assert v["leg2"]["sched_dest"] == dt.datetime.fromtimestamp(MID + 370 * 60, IST).isoformat()
 
 
 def test_delete_keeps_a_real_outcome_and_a_cancelled_journey_can_be_registered_again(aws):
@@ -280,3 +283,87 @@ def test_one_broken_journey_does_not_stop_the_others(aws):
     with pytest.raises(RuntimeError):
         evaluate.handler({"detail": {"as_of_ts": out["as_of_ts"]}}, CTX)
     assert "last_eval_ts" in aws.get_item(Key=store.journey_key(good))["Item"]
+
+
+class FakeBedrock:
+    def __init__(self, text=None, error=None):
+        self.text, self.error, self.calls = text, error, []
+
+    def converse(self, **kw):
+        self.calls.append(kw)
+        if self.error:
+            raise self.error
+        return {"stopReason": "end_turn", "output": {"message": {"content": [{"text": self.text}]}}}
+
+
+def test_explain_uses_only_our_facts_and_falls_back_to_them(aws, monkeypatch):
+    jid = json.loads(post(BODY)["body"])["journey_id"]
+    tick(aws, n=12 * 6)
+    ask = lambda: json.loads(call("GET", f"/journeys/{jid}/explain")["body"])
+    v = json.loads(call("GET", f"/journeys/{jid}")["body"])
+    assert v["weather"].startswith("Dense fog on its route: visibility 300 m")
+    facts = "\n".join(api.facts(v))
+    assert "You most likely missed train 12002" in facts and "Plan B: train 12003" in facts
+
+    fake = FakeBedrock(error=api.ClientError({"Error": {"Code": "AccessDeniedException", "Message": "no"}}, "Converse"))
+    monkeypatch.setattr(api, "bedrock", lambda: fake)
+    assert ask() == {"text": " ".join(api.facts(v)), "source": "template", "as_of": v["as_of"]}
+
+    fake.error, fake.text = None, "Fog slowed your first train, so you will miss the 04:30 train; it is 99% sure."
+    assert ask()["source"] == "template"  # 99 is a number the facts don't have
+    fake.text = "Dense fog slowed train 12001, so you most likely missed train 12002. Train 12003 is your plan B."
+    assert ask() == {"text": fake.text, "source": "bedrock", "as_of": v["as_of"]}
+    assert fake.calls[-1]["messages"][0]["content"][0]["text"] == facts
+    n = len(fake.calls)
+    assert ask()["source"] == "bedrock" and len(fake.calls) == n  # cached for this replay time
+    assert call("DELETE", f"/journeys/{jid}/explain")["statusCode"] == 405
+
+
+def clock_now(t):
+    return store.from_item(t.get_item(Key=store.CLOCK)["Item"])
+
+
+def test_demo_loop_replays_the_same_window(aws, monkeypatch):
+    lo, hi = MID + 3600, MID + 3600 + 15 * 60
+    loop = [dt.datetime.fromtimestamp(x, IST).isoformat() for x in (lo, hi)]
+    seen = [ingest.handler({"advance_min": 5, "tick_id": f"t{i}", "loop": loop}, CTX)["as_of_ts"] for i in range(6)]
+    assert seen == [lo, lo + 300, lo + 600, hi, lo, lo + 300]  # jumps in, runs to the end, starts again
+    assert json.loads(call("GET", "/clock")["body"]) == {"as_of": dt.datetime.fromtimestamp(lo + 300, IST).isoformat(), "loop": loop}
+    monkeypatch.setattr(api.time, "time", lambda: clock_now(aws)["ticked_at"] + 600)  # the scheduler stopped
+    assert json.loads(call("GET", "/clock")["body"])["loop"] is None
+    ingest.handler({"advance_min": 5, "tick_id": "manual"}, CTX)
+    assert "loop" not in clock_now(aws)  # a manual tick ends the loop
+
+
+def test_journey_without_email_shows_its_alerts_on_the_page(aws, monkeypatch):
+    r = post({**BODY, "email": ""})
+    assert r["statusCode"] == 201 and json.loads(r["body"])["email"] == "none"
+    jid = json.loads(r["body"])["journey_id"]
+    tick(aws, n=12 * 6)
+    note = notes(aws, jid)[-1]
+    assert note["email_hash"] is None
+    real = boto3.client
+
+    def client(name, **kw):
+        c = real(name, **kw)
+        c.publish = lambda **a: pytest.fail("no email to send to")
+        return c
+    monkeypatch.setattr(notify.boto3, "client", client)
+    assert notify.handler(stream_record(note), CTX)["sent"] == 0
+    v = json.loads(call("GET", f"/journeys/{jid}")["body"])
+    assert v["email"] == "none" and v["notifications"][-1]["status"] == "NO_EMAIL"
+    assert v["notifications"][-1]["message"] == note["message"] and v["clock"] > v["as_of"]  # the clock moves on after the journey ends
+
+
+def test_journey_can_be_registered_again_after_the_loop_restarts(aws):
+    start = dt.datetime.fromtimestamp(clock_now(aws)["as_of_ts"], IST).isoformat()
+    jid = json.loads(post(BODY)["body"])["journey_id"]
+    tick(aws, n=12 * 6)
+    assert post(BODY)["statusCode"] == 400  # train 2 has left at this replay time
+    ingest.handler({"set_clock": start, "tick_id": "loop-again"}, CTX)
+    assert call("POST", f"/journeys/{jid}/restart", key=None)["statusCode"] == 201  # same email, no form to fill
+    j = store.from_item(aws.get_item(Key=store.journey_key(jid))["Item"])
+    assert j["state"] != "ENDED" and j.get("last_eval_ts") is None and j["notify_count"] > 0  # fresh, NOTIFY keys stay unique
+    assert j["email"] == BODY["email"] and json.loads(call("GET", f"/journeys/{jid}")["body"])["notifications"] == []
+    assert json.loads(call("POST", f"/journeys/{jid}/restart")["body"])["note"] == "journey already registered"
+    assert call("POST", f"/journeys/{jid}/restart", who="arn:aws:iam::111122223333:user/other")["statusCode"] == 404

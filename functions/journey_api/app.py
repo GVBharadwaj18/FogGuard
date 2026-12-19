@@ -1,6 +1,8 @@
-"""JourneyApiFn (Function URL, AWS_IAM): POST/GET/DELETE /journeys, exactly as contract C3 (docs/team/README.md).
+"""JourneyApiFn (Function URL, AWS_IAM): POST/GET/DELETE /journeys and GET /journeys/{id}/explain, exactly as contract C3 (docs/team/README.md).
 
-POST /journeys {email, journey_date, leg1_train_no, leg2_train_no, destination_code, transfer_profile}
+POST /journeys {email, journey_date, leg1_train_no, leg2_train_no, destination_code, transfer_profile}  (email optional)
+POST /journeys/{id}/restart: register the same journey again (same email) once the demo loop has started again.
+GET /clock: the replay time, and the demo loop while the scheduler is running it.
 The owner (user_id) is the signed caller, never a body field: a caller can only see, change and get alerts for its own journeys.
 journey_date is leg 1's start date. Leg 2's run is the one that leaves CNB 10 min - 6 h after leg 1's scheduled arrival.
 """
@@ -14,6 +16,8 @@ import time
 
 import boto3
 from boto3.dynamodb.conditions import Key
+from botocore.config import Config
+from botocore.exceptions import BotoCoreError, ClientError
 
 from fogmode import store
 from fogmode.policy import new_state
@@ -21,8 +25,13 @@ from fogmode.policy import new_state
 IST = dt.timezone(dt.timedelta(hours=5, minutes=30))
 PROFILES = {"FAST", "STANDARD", "STEP_FREE"}
 TTL_S = 3 * 86400
+LOOP_LIVE_S = 150  # the scheduler ticks every 60 s: no tick for this long means the demo loop is off
 MAX_NEW_EMAILS_PER_DAY = 50  # SNS sends a confirmation to every new address: cap it so the API can't be used to spam
 OWNER_KEY = re.compile(r"[A-Za-z0-9_-]{32,128}")
+MODEL = os.environ.get("MODEL_ID", "apac.amazon.nova-lite-v1:0")
+SYSTEM = ("You explain a train connection alert to a passenger in plain, calm English. Use only the facts given. "
+          "You may link them (for example fog slowing a train), but add no numbers, times, causes or advice that are not in them. "
+          "Write 2 or 3 short sentences. No list, no greeting, no heading.")
 
 
 def resp(code, body=None):
@@ -67,12 +76,13 @@ def caller(event):
 
 def validate(table, b):
     """Returns (journey fields, None) or (None, error message)."""
-    need = ["user_id", "email", "journey_date", "leg1_train_no", "leg2_train_no", "destination_code"]
-    if bad := [k for k in need + ["transfer_profile"] if not isinstance(b.get(k) or "", (str, int)) or isinstance(b.get(k), bool)]:
+    need = ["user_id", "journey_date", "leg1_train_no", "leg2_train_no", "destination_code"]
+    if bad := [k for k in need + ["email", "transfer_profile"] if not isinstance(b.get(k) or "", (str, int)) or isinstance(b.get(k), bool)]:
         return None, f"must be text: {', '.join(bad)}"
     if missing := [k for k in need if not str(b.get(k) or "").strip()]:
         return None, f"missing: {', '.join(missing)}"
-    if len(str(b["email"]).strip()) > 254 or not re.fullmatch(r"[^@\s]+@[^@\s]+\.[^@\s]+", str(b["email"]).strip()):
+    email = str(b.get("email") or "").strip().lower() or None  # no email: alerts show on the status page only
+    if email and (len(email) > 254 or not re.fullmatch(r"[^@\s]+@[^@\s]+\.[^@\s]+", email)):
         return None, "email is not valid"
     profile = b.get("transfer_profile") or "STANDARD"
     if profile not in PROFILES:
@@ -103,7 +113,7 @@ def validate(table, b):
         if pol[0] <= cnb_ts(d2, t2["cnb_dep_min"]) - arr <= pol[1] and get(store.run_key(t2["train_no"], d2)):
             if clock is not None and cnb_ts(d2, t2["cnb_dep_min"]) <= clock:
                 return None, f"train {t2['train_no']} has already left Kanpur Central at the replay time ({iso(int(clock))})"
-            return {"user_id": b["user_id"], "email": str(b["email"]).strip().lower(), "profile": profile, "dest": dest,
+            return {"user_id": b["user_id"], "email": email, "profile": profile, "dest": dest,
                     "leg1": {"train_no": t1["train_no"], "journey_date": b["journey_date"]},
                     "leg2": {"train_no": t2["train_no"], "journey_date": d2}}, None
     return None, f"no run of train {t2['train_no']} leaves Kanpur Central 10 min - 6 h after train {t1['train_no']} arrives"
@@ -116,11 +126,13 @@ def create(table, sns, b):
     raw = "|".join([j["user_id"], j["leg1"]["train_no"], j["leg1"]["journey_date"], j["leg2"]["train_no"], j["dest"]])
     jid = hashlib.sha256(raw.encode()).hexdigest()[:16]
     old = table.get_item(Key=store.journey_key(jid)).get("Item")
-    if old and old.get("end_reason") != "CANCELLED":
+    clock = (table.get_item(Key=store.CLOCK).get("Item") or {}).get("as_of_ts")
+    rewound = old and clock is not None and int(old.get("last_eval_ts") or 0) > clock  # the demo loop started again
+    if old and old.get("end_reason") != "CANCELLED" and not rewound:
         return resp(200, {"journey_id": jid, "leg2_journey_date": j["leg2"]["journey_date"], "note": "journey already registered"})
     expires = int(time.time()) + TTL_S
-    h = store.email_hash(j["email"])
-    status = subscription(sns, table, h)
+    h = store.email_hash(j["email"]) if j["email"] else None
+    status = subscription(sns, table, h) if h else "none"
     if status is None:
         day = dt.datetime.now(dt.timezone.utc).date().isoformat()
         try:
@@ -137,6 +149,7 @@ def create(table, sns, b):
     # a cancelled journey registered again starts fresh, but keeps counting its NOTIFY items (their keys must stay unique)
     item = {**store.journey_key(jid), **j, **new_state(), "id": jid, "version": int(old["version"]) + 1 if old else 0,
             "notify_count": int(old.get("notify_count", 0)) if old else 0,
+            "notify_from": int(old.get("notify_count", 0)) if old else 0,  # GET shows only this registration's alerts
             "gsi1pk": "ACTIVE", "gsi1sk": f"{j['leg1']['journey_date']}#{jid}", "expires_at": expires}
     cond = {"ConditionExpression": "version = :v", "ExpressionAttributeValues": {":v": old["version"]}} if old else \
         {"ConditionExpression": "attribute_not_exists(pk)"}
@@ -161,18 +174,89 @@ def view(table, sns, j):
                 "delay_min": dict(zip(("q10", "q50", "q90"), (round(v, 1) for v in q))) if q else None}
 
     pb = j.get("plan_b")
+
+    def dest_arr(train_no, dep_ts):
+        """Scheduled arrival at the journey's destination, from the train's timetable (minutes from its run's start)."""
+        t = get(store.train_key(train_no))
+        s = next((s for sn, s in (t.get("stops") or {}).items() if s["code"] == j["dest"] and int(sn) > t["hub_sn"]), None)
+        return iso(dep_ts + round((s["sched_min"] - t["cnb_dep_min"]) * 60)) if s and dep_ts else None
+
+    l2t, l2run = get(store.train_key(j["leg2"]["train_no"])), get(store.run_key(j["leg2"]["train_no"], j["leg2"]["journey_date"]))
+    l2dep = l2run["midnight_ts"] + round(l2t["cnb_dep_min"] * 60) if l2run and l2t.get("cnb_dep_min") is not None else None
     notes = table.query(KeyConditionExpression=Key("pk").eq(f"JOURNEY#{j['id']}") & Key("sk").begins_with("NOTIFY#"))["Items"]
     return {"journey_id": j["id"], "state": j["state"], "end_reason": j.get("end_reason"),
             "as_of": iso(j.get("last_eval_ts") or (get(store.CLOCK) or {}).get("as_of_ts")),
             "journey_date": j["leg1"]["journey_date"], "destination_code": j["dest"], "transfer_profile": j["profile"],
-            "leg1": leg(1, "cnb_arr_min"), "leg2": leg(2, "cnb_dep_min"),
+            "leg1": leg(1, "cnb_arr_min"), "leg2": {**leg(2, "cnb_dep_min"), "sched_dest": dest_arr(j["leg2"]["train_no"], l2dep)},
             "p_miss": j.get("last_p_miss"),
             "p_miss_history": [{"as_of": iso(t), "p_miss": p} for t, p in j.get("p_miss_history") or []],
             "plan_b": pb and {"train_no": pb["train_no"], "name": get(store.train_key(pb["train_no"])).get("name"),
                               "sched_cnb_dep": iso(pb["sched_dep_ts"]), "p_make": pb["p_make"]},
-            "notifications": [{"kind": n["kind"], "created_at": iso(int(n["as_of_ts"])), "status": n["delivery_status"]}
-                              for n in sorted(notes, key=lambda n: n["sk"])],
-            "email": subscription(sns, table, store.email_hash(j["email"])) or "unsubscribed"}
+            "alternatives": [{"train_no": x["train_no"], "name": get(store.train_key(x["train_no"])).get("name"),
+                              "sched_cnb_dep": iso(x["sched_dep_ts"]), "sched_dest": dest_arr(x["train_no"], x["sched_dep_ts"]),
+                              "p_make": x["p_make"]} for x in j.get("alternatives") or []],
+            "notifications": [{"kind": n["kind"], "created_at": iso(int(n["as_of_ts"])), "status": n["delivery_status"],
+                               "subject": n["subject"], "message": n["message"]} for n in sorted(notes, key=lambda n: n["sk"])
+                              if int(n["sk"][7:]) > j.get("notify_from", 0)],
+            "weather": j.get("weather"), "clock": iso((get(store.CLOCK) or {}).get("as_of_ts")),
+            "email": "none" if not j.get("email") else subscription(sns, table, store.email_hash(j["email"])) or "unsubscribed"}
+
+
+def clock_view(table):
+    c = store.from_item(table.get_item(Key=store.CLOCK).get("Item") or {})
+    live = c.get("loop") and time.time() - c.get("ticked_at", 0) < LOOP_LIVE_S
+    return {"as_of": iso(c.get("as_of_ts")), "loop": c["loop"] if live else None}
+
+
+def facts(v):
+    """The status page's facts as sentences: the template explanation, and all that Bedrock may use."""
+    l1, l2, d, pb, p = v["leg1"], v["leg2"], v["leg1"]["delay_min"], v["plan_b"], v["p_miss"]
+    tr = lambda x: " ".join(filter(None, ["train", x["train_no"], x["name"]]))
+    dep = tr(l2) + (f" ({l2['sched_cnb'][11:16]} from Kanpur Central)" if l2["sched_cnb"] else "")
+    out = [{"CONNECTED": f"You made your change to {dep}.", "MISSED": f"You most likely missed {dep}.",
+            "EXPIRED": f"Fog Mode stopped watching your change to {dep}.",
+            "CANCELLED": f"You stopped watching your change to {dep}."}.get(v["end_reason"])
+           or (f"The chance that you miss {dep} is {p:.0%}." if p is not None else f"Your change to {dep} has not been checked yet.")]
+    if d and l1["reported_at_cnb"]:
+        out.append(f"{'T' + tr(l1)[1:]} reached Kanpur Central {d['q50']:.0f} min late.")
+    elif d:
+        out.append(f"{'T' + tr(l1)[1:]} is expected about {d['q50']:.0f} min late at Kanpur Central "
+                   f"(likely {d['q10']:.0f} to {d['q90']:.0f} min).")
+    if v.get("weather"):
+        out.append(v["weather"])
+    if pb and v["end_reason"] != "CONNECTED":
+        out.append(f"Plan B: {tr(pb)} leaves Kanpur Central at {pb['sched_cnb_dep'][11:16]}, "
+                   f"with a {pb['p_make']:.0%} chance that you can catch it.")
+        more = v.get("alternatives", [])[1:]
+        if more:
+            out.append("Other reliable trains: " + "; ".join(f"{tr(x)} at {x['sched_cnb_dep'][11:16]}" for x in more) + ".")
+    return out
+
+
+def bedrock():
+    return boto3.client("bedrock-runtime", config=Config(connect_timeout=3, read_timeout=8, retries={"max_attempts": 1}))
+
+
+def explain(table, key, v, cached):
+    """{text, source, as_of}: Bedrock rewords the facts once per replay time; the facts themselves are the fallback."""
+    if cached and cached.get("as_of") == v["as_of"]:
+        return {**cached, "source": "bedrock"}
+    lines = facts(v)
+    try:
+        r = bedrock().converse(modelId=MODEL, system=[{"text": SYSTEM}],
+                               messages=[{"role": "user", "content": [{"text": "\n".join(lines)}]}],
+                               inferenceConfig={"maxTokens": 220, "temperature": 0.2})
+        text = r["output"]["message"]["content"][0]["text"].strip()
+        nums = lambda t: {int(n) for n in re.findall(r"\d+", t)}
+        # a reply cut short, empty, or with a number the facts don't have is dropped: numbers come from our model only
+        if r.get("stopReason") != "end_turn" or not text or len(text) > 700 or not nums(text) <= nums("\n".join(lines)):
+            raise ValueError(f"unusable reply ({r.get('stopReason')}): {text[:200]!r}")
+    except (BotoCoreError, ClientError, KeyError, IndexError, TypeError, ValueError) as e:
+        print(f"explain fallback: {e}")
+        return {"text": " ".join(lines), "source": "template", "as_of": v["as_of"]}
+    out = {"text": text, "as_of": v["as_of"]}
+    table.update_item(Key=key, UpdateExpression="SET #x = :e", ExpressionAttributeNames={"#x": "explain"}, ExpressionAttributeValues={":e": out})
+    return {**out, "source": "bedrock"}
 
 
 def handler(event, context):
@@ -181,6 +265,8 @@ def handler(event, context):
     owner = caller(event)
     if not owner:
         return resp(401, {"error": "signed request required"})
+    if method == "GET" and path == "/clock":
+        return resp(200, clock_view(table))
     if method == "POST" and path == "/journeys":
         try:
             body = event.get("body") or "{}"
@@ -190,13 +276,23 @@ def handler(event, context):
         if not isinstance(b, dict):
             return resp(400, {"error": "body must be a JSON object"})
         return create(table, sns, {**b, "user_id": owner})
-    m = re.fullmatch(r"/journeys/([0-9a-f]{16})", path)
+    m = re.fullmatch(r"/journeys/([0-9a-f]{16})(/explain|/restart)?", path)
     if not m:
         return resp(404, {"error": "not found"})
     key = store.journey_key(m.group(1))
     item = table.get_item(Key=key).get("Item")
     if not item or item.get("user_id") != owner:  # someone else's journey looks the same as a missing one
         return resp(404, {"error": "no such journey"})
+    if method == "GET" and m.group(2) == "/explain":
+        j = store.from_item(item)
+        return resp(200, explain(table, key, view(table, sns, j), j.get("explain")))
+    if method == "POST" and m.group(2) == "/restart":  # create() starts it fresh only if the clock went back past it
+        j = store.from_item(item)
+        return create(table, sns, {"user_id": owner, "email": j.get("email"), "journey_date": j["leg1"]["journey_date"],
+                                   "leg1_train_no": j["leg1"]["train_no"], "leg2_train_no": j["leg2"]["train_no"],
+                                   "destination_code": j["dest"], "transfer_profile": j["profile"]})
+    if m.group(2):
+        return resp(405, {"error": "method not allowed"})
     if method == "GET":
         return resp(200, view(table, sns, store.from_item(item)))
     if method == "DELETE":

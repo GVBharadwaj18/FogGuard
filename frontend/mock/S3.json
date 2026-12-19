@@ -1,0 +1,199 @@
+{
+  "journey_id": "S3",
+  "state": "ENDED",
+  "end_reason": "MISSED",
+  "as_of": "2026-01-22T10:20:00+05:30",
+  "journey_date": "2026-01-21",
+  "destination_code": "PRYJ",
+  "transfer_profile": "STANDARD",
+  "leg1": {
+    "train_no": "12312",
+    "journey_date": "2026-01-21",
+    "name": "NETAJI EXPRESS",
+    "sched_cnb": "2026-01-22T13:45:00+05:30",
+    "reported_at_cnb": false,
+    "delay_min": {
+      "q10": 87.3,
+      "q50": 121.9,
+      "q90": 215.8
+    }
+  },
+  "leg2": {
+    "train_no": "12488",
+    "journey_date": "2026-01-22",
+    "name": "SEEMANCHAL EXP",
+    "sched_cnb": "2026-01-22T14:15:00+05:30",
+    "reported_at_cnb": false,
+    "delay_min": {
+      "q10": 1.7,
+      "q50": 29.1,
+      "q90": 56.3
+    },
+    "sched_dest": "2026-01-22T16:55:00+05:30"
+  },
+  "p_miss": 0.9605,
+  "p_miss_history": [
+    {
+      "as_of": "2026-01-22T07:45:00+05:30",
+      "p_miss": 0.8145
+    },
+    {
+      "as_of": "2026-01-22T07:50:00+05:30",
+      "p_miss": 0.8145
+    },
+    {
+      "as_of": "2026-01-22T07:55:00+05:30",
+      "p_miss": 0.8145
+    },
+    {
+      "as_of": "2026-01-22T08:00:00+05:30",
+      "p_miss": 0.8135
+    },
+    {
+      "as_of": "2026-01-22T08:05:00+05:30",
+      "p_miss": 0.8135
+    },
+    {
+      "as_of": "2026-01-22T08:10:00+05:30",
+      "p_miss": 0.8225
+    },
+    {
+      "as_of": "2026-01-22T08:15:00+05:30",
+      "p_miss": 0.826
+    },
+    {
+      "as_of": "2026-01-22T08:20:00+05:30",
+      "p_miss": 0.8255
+    },
+    {
+      "as_of": "2026-01-22T08:25:00+05:30",
+      "p_miss": 0.823
+    },
+    {
+      "as_of": "2026-01-22T08:30:00+05:30",
+      "p_miss": 0.815
+    },
+    {
+      "as_of": "2026-01-22T08:35:00+05:30",
+      "p_miss": 0.8085
+    },
+    {
+      "as_of": "2026-01-22T08:40:00+05:30",
+      "p_miss": 0.8725
+    },
+    {
+      "as_of": "2026-01-22T08:45:00+05:30",
+      "p_miss": 0.8735
+    },
+    {
+      "as_of": "2026-01-22T08:50:00+05:30",
+      "p_miss": 0.8815
+    },
+    {
+      "as_of": "2026-01-22T08:55:00+05:30",
+      "p_miss": 0.8785
+    },
+    {
+      "as_of": "2026-01-22T09:00:00+05:30",
+      "p_miss": 0.8795
+    },
+    {
+      "as_of": "2026-01-22T09:05:00+05:30",
+      "p_miss": 0.8775
+    },
+    {
+      "as_of": "2026-01-22T09:10:00+05:30",
+      "p_miss": 0.8805
+    },
+    {
+      "as_of": "2026-01-22T09:15:00+05:30",
+      "p_miss": 0.8805
+    },
+    {
+      "as_of": "2026-01-22T09:20:00+05:30",
+      "p_miss": 0.8765
+    },
+    {
+      "as_of": "2026-01-22T09:25:00+05:30",
+      "p_miss": 0.937
+    },
+    {
+      "as_of": "2026-01-22T09:30:00+05:30",
+      "p_miss": 0.936
+    },
+    {
+      "as_of": "2026-01-22T09:35:00+05:30",
+      "p_miss": 0.956
+    },
+    {
+      "as_of": "2026-01-22T09:40:00+05:30",
+      "p_miss": 0.9265
+    },
+    {
+      "as_of": "2026-01-22T09:45:00+05:30",
+      "p_miss": 0.9055
+    },
+    {
+      "as_of": "2026-01-22T09:50:00+05:30",
+      "p_miss": 0.889
+    },
+    {
+      "as_of": "2026-01-22T09:55:00+05:30",
+      "p_miss": 0.8795
+    },
+    {
+      "as_of": "2026-01-22T10:00:00+05:30",
+      "p_miss": 0.8305
+    },
+    {
+      "as_of": "2026-01-22T10:05:00+05:30",
+      "p_miss": 0.903
+    },
+    {
+      "as_of": "2026-01-22T10:10:00+05:30",
+      "p_miss": 0.8985
+    },
+    {
+      "as_of": "2026-01-22T10:15:00+05:30",
+      "p_miss": 0.959
+    },
+    {
+      "as_of": "2026-01-22T10:20:00+05:30",
+      "p_miss": 0.9605
+    }
+  ],
+  "plan_b": {
+    "train_no": "12398",
+    "name": "MAHABODHI EXP",
+    "sched_cnb_dep": "2026-01-22T18:00:00+05:30",
+    "p_make": 0.942
+  },
+  "alternatives": [
+    {
+      "train_no": "12398",
+      "name": "MAHABODHI EXP",
+      "sched_cnb_dep": "2026-01-22T18:00:00+05:30",
+      "sched_dest": "2026-01-22T20:25:00+05:30",
+      "p_make": 0.942
+    }
+  ],
+  "notifications": [
+    {
+      "kind": "AT_RISK",
+      "created_at": "2026-01-22T07:50:00+05:30",
+      "status": "SENT",
+      "subject": "[AT RISK] Fog Mode: 81% chance to miss train 12488 at Kanpur Central",
+      "message": "🟠 CONNECTION AT RISK\nYour 14:15 change to train 12488 at Kanpur Central is at risk.\n\nChance of missing it: 81%\nTrain 12312: ~98 min late at Kanpur Central (likely 47–156 min)\nDense fog on its route: visibility 80 m near Shikohabad Jn (Kanpur Central 5000 m).\nPlan B: train 15003 departs 17:00, 93% catchable\nAlso: train 12398 at 18:00 (100%)\n\nReplay time: 22 Jan 07:50 IST"
+    },
+    {
+      "kind": "MISSED",
+      "created_at": "2026-01-22T10:20:00+05:30",
+      "status": "SENT",
+      "subject": "[MISSED] Fog Mode: you will likely miss train 12488 at Kanpur Central",
+      "message": "🔴 MISSED CONNECTION\nYou will most likely miss train 12488 (14:15) at Kanpur Central.\n\nChance of missing it: 96%\nTrain 12312: ~122 min late at Kanpur Central (likely 87–216 min)\nWeather: clear on its route (no fog).\nPlan B: train 12398 departs 18:00, 94% catchable\n\nReplay time: 22 Jan 10:20 IST"
+    }
+  ],
+  "weather": "Weather: clear on its route (no fog).",
+  "clock": "2026-01-22T10:20:00+05:30",
+  "email": "confirmed"
+}

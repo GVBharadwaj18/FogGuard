@@ -1,0 +1,30 @@
+{
+  "journey_id": "new",
+  "state": "OK",
+  "end_reason": null,
+  "as_of": null,
+  "journey_date": "2026-01-19",
+  "destination_code": "ON",
+  "transfer_profile": "STANDARD",
+  "leg1": {
+    "train_no": "14123",
+    "journey_date": "2026-01-19",
+    "name": "CNB INTERCITY EXP",
+    "sched_cnb": "2026-01-19T09:40:00+05:30",
+    "reported_at_cnb": false,
+    "delay_min": null
+  },
+  "leg2": {
+    "train_no": "11109",
+    "journey_date": "2026-01-19",
+    "name": "JHS LJN INT EXP",
+    "sched_cnb": "2026-01-19T10:25:00+05:30",
+    "reported_at_cnb": false,
+    "delay_min": null
+  },
+  "p_miss": null,
+  "p_miss_history": [],
+  "plan_b": null,
+  "notifications": [],
+  "email": "pending"
+}

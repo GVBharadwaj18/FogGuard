@@ -9,3 +9,8 @@ data/
 # Built by scripts/build_lambda.py and scripts/build_replay.py
 build/
 catboost_info/
+
+# Frontend (NEXT_STEPS.md §3)
+frontend/node_modules/
+frontend/dist/
+frontend/.env*.local

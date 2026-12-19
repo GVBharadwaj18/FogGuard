@@ -68,18 +68,19 @@ def run(name, sc, email, check, lam, table, fns, url):
             break
         out = invoke(lam, fns["ingest"], {"advance_min": 5, "tick_id": f"{name}-{jid}-{t0}-{n}"})
         n += 1
-    notes = items(table, jid, "NOTIFY#")
+    mine = lambda: [x for x in items(table, jid, "NOTIFY#") if int(x["sk"][7:]) > j.get("notify_from", 0)]  # this registration's
+    notes = mine()
     for x in notes:
         print(f"  email {x['kind']:9} at replay time {time.strftime('%H:%M', time.gmtime(x['as_of_ts'] + 19800))} IST")
     print(f"  ended {j.get('end_reason')} after {n} ticks ({time.time() - t0:.0f} s)")
     if not check:
         return True
     for _ in range(30):  # NotifyFn runs from the DynamoDB stream, a few seconds behind
-        if all(x["delivery_status"] == "SENT" for x in items(table, jid, "NOTIFY#")):
+        if all(x["delivery_status"] == "SENT" for x in mine()):
             break
         time.sleep(2)
     got = [x["kind"] for x in notes]
-    sent = all(x["delivery_status"] == "SENT" for x in items(table, jid, "NOTIFY#"))
+    sent = all(x["delivery_status"] == "SENT" for x in mine())
     ok = got == sc["expected_emails"] and j.get("end_reason") == sc["expected_end"] and sent
     print(f"  {'PASS' if ok else 'FAIL'}: emails {got}, end {j.get('end_reason')}, all sent: {sent}")
     return ok
@@ -94,6 +95,9 @@ def main():
     scenarios = json.loads((ROOT / "build" / "demo_scenarios.json").read_text())
     lam, table = boto3.client("lambda"), boto3.resource("dynamodb").Table(output("TableName"))
     fns, url = {"ingest": output("IngestFnName"), "evaluate": output("EvaluateFnName")}, output("ApiUrl")
+    c = store.from_item(table.get_item(Key=store.CLOCK)["Item"])
+    if c.get("loop") and time.time() - c.get("ticked_at", 0) < 150:  # it would move the clock under us every minute
+        sys.exit("The demo loop is running (deployed with -Demo). Deploy without it first: powershell -File scripts/deploy.ps1")
     results = {n: run(n, sc, a.email, a.check, lam, table, fns, url) for n, sc in scenarios.items() if not a.only or n in a.only}
     if a.check:
         print("\n" + ", ".join(f"{n} {'PASS' if ok else 'FAIL'}" for n, ok in results.items()))

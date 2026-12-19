@@ -49,8 +49,14 @@ def departure_ts(leg, delays, min_dwell_min):
     return [max(leg["sched_dep_ts"], leg["sched_arr_ts"] + (d + min_dwell_min) * 60) for d in delays]
 
 
+MAX_ALTERNATIVES = 3  # plan B and up to 2 more: enough choice on the status page without a long list
+
+
 def assess(leg1, leg2, dist1, dist2, profile, as_of, params, candidates=()):
-    """p_miss, whether leg 2 has left, and plan B.
+    """p_miss, whether leg 2 has left, plan B, and the alternatives.
+
+    alternatives: the first MAX_ALTERNATIVES later trains that are as reliable as plan B (p_make >= plan_b_min_p_make),
+    by departure; plan B is the first of them, so its meaning (and the backtest's) is unchanged.
 
     candidates: [(leg, dist)] for later trains from CNB to the destination (already filtered to the date and window).
     """
@@ -61,15 +67,17 @@ def assess(leg1, leg2, dist1, dist2, profile, as_of, params, candidates=()):
     T = [t * 60 for t in transfer_minutes(profile, uT, r["transfer"])]
     p_miss = sum(a + t > d for a, t, d in zip(A, T, D)) / n
     leg2_left = dist2[0] == "fixed" and as_of >= D[0]
-    plan_b = None
+    alternatives = []
     for leg, dist in sorted(candidates, key=lambda c: c[0]["sched_dep_ts"]):
         Dc = _not_before(departure_ts(leg, _delays(dist, uD), r["min_dwell_min"]), dist, as_of)
         if dist[0] == "fixed" and as_of >= Dc[0]:
             continue  # already gone
         p_make = sum(a + t <= d for a, t, d in zip(A, T, Dc)) / n
         if p_make >= params["policy"]["plan_b_min_p_make"]:
-            plan_b = {"train_no": leg["train_no"], "sched_dep_ts": leg["sched_dep_ts"], "p_make": p_make}
-            break
+            alternatives.append({"train_no": leg["train_no"], "sched_dep_ts": leg["sched_dep_ts"], "p_make": p_make})
+            if len(alternatives) == MAX_ALTERNATIVES:
+                break
+    plan_b = alternatives[0] if alternatives else None
     a_med = sorted(A)[n // 2]
-    return {"p_miss": p_miss, "leg2_left": leg2_left, "plan_b": plan_b, "leg1_eta_ts": a_med,
+    return {"p_miss": p_miss, "leg2_left": leg2_left, "plan_b": plan_b, "alternatives": alternatives, "leg1_eta_ts": a_med,
             "leg1_delay_q": dist1[1:] if dist1[0] == "q" else (dist1[1],) * 3}

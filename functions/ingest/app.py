@@ -1,11 +1,14 @@
 """IngestFn: advance the replay clock, apply replay events to RUN states, publish TickIngested. design.md §7.5.
 
 Event: {"advance_min": 5, "tick_id": "..."} (normal tick) or {"set_clock": "2026-01-25T06:00:00+05:30", "tick_id": "..."}.
+The scheduler adds "loop": [start, end] (ISO): the demo loop. A tick that would leave [start, end] sets the clock to start,
+so the same foggy morning replays for whoever opens the site. The loop is kept on the clock item for GET /clock.
 A tick_id already applied changes nothing (the scheduler passes its execution id; retries reuse the request id).
 """
 import datetime as dt
 import json
 import os
+import time
 
 import boto3
 from boto3.dynamodb.conditions import Attr
@@ -65,6 +68,11 @@ def handler(event, context):
     if clock.get("last_tick_id") == tick_id:
         return {"skipped": "tick already applied", "as_of_ts": clock["as_of_ts"]}
     old = clock["as_of_ts"]
+    loop = event.get("loop") if all(event.get("loop") or [None]) else None
+    if loop:
+        a, b = (int(dt.datetime.fromisoformat(x).timestamp()) for x in loop)
+        if not a <= old + int(event.get("advance_min", 5)) * 60 <= b:
+            event = {**event, "set_clock": loop[0]}  # outside the loop, or at its end: start it again
     if "set_clock" in event:
         new = int(dt.datetime.fromisoformat(event["set_clock"]).timestamp())
         lo = new - LOOKBACK_S
@@ -89,9 +97,12 @@ def handler(event, context):
             if (f"{e['train_no']}#{e['journey_date']}", e["station_no"]) not in seen]
     net = [x for x in net if new - NETWORK_S < x[0] <= new]
     table.put_item(Item=store.to_item({**store.NETWORK, "events": net}))
-    table.update_item(Key=store.CLOCK, UpdateExpression="SET as_of_ts = :n, version = :v1, last_tick_id = :t",
-                      ConditionExpression=Attr("version").eq(clock["version"]),
-                      ExpressionAttributeValues={":n": new, ":v1": clock["version"] + 1, ":t": tick_id})
+    values = {":n": new, ":v1": clock["version"] + 1, ":t": tick_id, ":w": int(time.time())}
+    if loop:
+        values[":l"] = loop
+    table.update_item(Key=store.CLOCK, ConditionExpression=Attr("version").eq(clock["version"]), ExpressionAttributeValues=values,
+                      UpdateExpression="SET as_of_ts = :n, version = :v1, last_tick_id = :t, ticked_at = :w"
+                      + (", #l = :l" if loop else " REMOVE #l"), ExpressionAttributeNames={"#l": "loop"})
     events.put_events(Entries=[{"EventBusName": os.environ["BUS"], "Source": "fogmode.ingest", "DetailType": "TickIngested",
                                 "Detail": json.dumps({"as_of_ts": new})}])
     return {"as_of_ts": new, "events": len(evs)}

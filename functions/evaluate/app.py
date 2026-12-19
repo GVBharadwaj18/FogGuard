@@ -139,7 +139,7 @@ BADGE = {"AT_RISK": ("\U0001F7E0", "CONNECTION AT RISK"), "RECOVERED": ("\U0001F
          "MISSED": ("\U0001F534", "MISSED CONNECTION")}
 
 
-def message(kind, j, tick, a, plan_b):
+def message(kind, j, tick, a, plan_b, alts=()):
     t1 = tick.trains[j["leg1"]["train_no"]]
     run1 = tick.run(j["leg1"]["train_no"], j["leg1"]["journey_date"])
     q, t2 = a["leg1_delay_q"], j["leg2"]["train_no"]
@@ -156,6 +156,8 @@ def message(kind, j, tick, a, plan_b):
     if kind != "RECOVERED":
         lines.append(f"Plan B: train {plan_b['train_no']} departs {hhmm(plan_b['sched_dep_ts'])}, {plan_b['p_make']:.0%} catchable"
                      if plan_b else "Plan B: no reliable later train within 6 hours")
+        if len(alts) > 1:
+            lines.append("Also: " + "; ".join(f"train {x['train_no']} at {hhmm(x['sched_dep_ts'])} ({x['p_make']:.0%})" for x in alts[1:]))
     lines += ["", f"Replay time: {dt.datetime.fromtimestamp(tick.as_of, IST):%d %b %H:%M} IST"]
     subject = {"AT_RISK": f"[AT RISK] Fog Mode: {a['p_miss']:.0%} chance to miss train {t2} at Kanpur Central",
                "RECOVERED": f"[SAFE AGAIN] Fog Mode: train {t2} at Kanpur Central",
@@ -170,22 +172,24 @@ def evaluate(tick, j):
     d1, d2 = (tick.dist(j[k]["train_no"], j[k]["journey_date"]) for k in ("leg1", "leg2"))
     a = assess(l1, l2, d1, d2, j["profile"], tick.as_of, PARAMS)
     st, kind = apply_policy({k: j[k] for k in POLICY_KEYS}, a, tick.as_of, l2["sched_dep_ts"], PARAMS)
-    plan_b = j.get("plan_b")
+    plan_b, alts = j.get("plan_b"), j.get("alternatives") or []
     if kind in ("AT_RISK", "MISSED"):  # plan B only when emailing, as in the backtest
-        plan_b = assess(l1, l2, d1, d2, j["profile"], tick.as_of, PARAMS, tick.candidates(l2, j["dest"]))["plan_b"]
+        b = assess(l1, l2, d1, d2, j["profile"], tick.as_of, PARAMS, tick.candidates(l2, j["dest"]))
+        plan_b, alts = b["plan_b"], b["alternatives"]
     q = lambda d: list(d[1:]) if d[0] == "q" else [d[1]] * 3
     history = (j.get("p_miss_history") or [])[-(HISTORY - 1):] + [[tick.as_of, a["p_miss"]]]  # for the status page
-    new = {**j, **st, "last_p_miss": a["p_miss"], "plan_b": plan_b, "last_eval_ts": tick.as_of, "version": j["version"] + 1,
+    new = {**j, **st, "last_p_miss": a["p_miss"], "plan_b": plan_b, "alternatives": alts, "last_eval_ts": tick.as_of, "version": j["version"] + 1,
            "leg1_q": q(d1), "leg2_q": q(d2), "leg1_reported": d1[0] == "fixed", "leg2_reported": d2[0] == "fixed",
-           "p_miss_history": history}
+           "p_miss_history": history,
+           "weather": weather_lines(tick, tick.trains[j["leg1"]["train_no"]], tick.run(j["leg1"]["train_no"], j["leg1"]["journey_date"]))[0]}
     if st["state"] == "ENDED":
         new.pop("gsi1pk", None)  # leaves the active-journeys index
     note = None
     if kind:
         new["notify_count"] = j.get("notify_count", 0) + 1
-        subject, body = message(kind, j, tick, a, plan_b)
+        subject, body = message(kind, j, tick, a, plan_b, alts)
         note = {"pk": j["pk"], "sk": f"NOTIFY#{new['notify_count']:04d}", "kind": kind, "user_id": j["user_id"],
-                "email_hash": store.email_hash(j["email"]),
+                "email_hash": store.email_hash(j["email"]) if j.get("email") else None,
                 "subject": subject, "message": body, "as_of_ts": tick.as_of, "delivery_status": "PENDING",
                 "expires_at": j.get("expires_at")}
     return new, note

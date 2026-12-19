@@ -84,3 +84,11 @@ def test_plan_b_is_the_earliest_catchable_train():
              ({"train_no": "44444", "sched_arr_ts": None, "sched_dep_ts": T0 + 120 * 60}, ("q", 0, 5, 20))]
     r = assess(LEG1, LEG2, ("q", 30, 45, 80), ("q", 0, 5, 20), "STANDARD", T0 - 3600, PARAMS, later)
     assert r["plan_b"]["train_no"] == "44444" and r["plan_b"]["p_make"] >= 0.8
+    assert [a["train_no"] for a in r["alternatives"]] == ["44444"]  # 33333 is too risky to offer
+
+
+def test_alternatives_are_the_first_three_reliable_trains():
+    later = [({"train_no": str(n), "sched_arr_ts": None, "sched_dep_ts": T0 + h * 3600}, ("q", 0, 5, 20))
+             for n, h in [(55555, 5), (33333, 2), (44444, 3), (66666, 4)]]
+    r = assess(LEG1, LEG2, ("q", 30, 45, 80), ("q", 0, 5, 20), "STANDARD", T0 - 3600, PARAMS, later)
+    assert [a["train_no"] for a in r["alternatives"]] == ["33333", "44444", "66666"] and r["plan_b"] == r["alternatives"][0]

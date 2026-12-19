@@ -17,8 +17,8 @@ This file is the work plan for the last part of the project. Follow it top to bo
 | Demo driver | Done. `eval/pick_demo.py` and `scripts/replay_fast.py --assert` pass scenarios S1, S2 and S3 on the deployed stack |
 | API for the browser | Done and checked. Cognito guest credentials, SigV4 signing, the `x-fogguard-owner` key, CORS for `http://localhost:5173`. One guest can't see another guest's journeys |
 | Tests | `pytest`: 54 pass |
-| **Frontend** | **Not started.** No `frontend/` folder exists yet |
-| **Frontend hosting** (S3 + CloudFront) | **Not started.** Nothing for it in `template.yaml` yet |
+| **Frontend** | **Built (19 Dec), Steps 1–7 done.** `frontend/` works against the deployed API: the register → status → cancel flow was tested in a real browser and with `frontend/scripts/api_check.mjs`. The code is the source of truth now; the snippets below are how it was built |
+| **Frontend hosting** (S3 + CloudFront) | **Done (19 Dec)**: https://d2ip5vbycp9nkk.cloudfront.net (§6) |
 | Final README (results, limitations) | Not started |
 
 **What's left:**
@@ -99,8 +99,8 @@ frontend/.env*.local
 | Framework | **Vite + React, plain JavaScript** (no TypeScript) |
 | Routing | Hash routing, with no router library: `#/` is the register form, `#/journey/<id>` is a status page. Hash routes need no server rewrite rules on CloudFront |
 | Chart | Hand-written inline `<svg>` polyline (about 30 lines). **No chart library** |
-| Styling | One plain CSS file. No UI kit, no web fonts (use the system font stack) |
-| Runtime dependencies (only these) | `react`, `react-dom`, `@aws-sdk/credential-providers`, `@smithy/signature-v4`, `@smithy/protocol-http`, `@aws-crypto/sha256-js` |
+| Styling | One plain CSS file, no UI kit. Fonts are open-source npm packages (`@fontsource/big-shoulders-display`, `atkinson-hyperlegible`, `ibm-plex-mono`) **bundled into the build**, so they are served from our own S3/CloudFront, not a font service |
+| Runtime dependencies (only these) | `react`, `react-dom`, `@aws-sdk/client-cognito-identity`, `@aws-sdk/credential-provider-cognito-identity` (the browser-only parts; `@aws-sdk/credential-providers` pulls in Node-only code and breaks the build), `@smithy/signature-v4`, `@smithy/protocol-http`, `@aws-crypto/sha256-js` |
 | Config | Vite environment variables in `frontend/.env.local` (git-ignored) |
 
 **Target layout:**
@@ -111,7 +111,9 @@ frontend/
   vite.config.js
   .env.local                 (not committed)
   public/trains.json         (made by Step 2; committed)
-  mock/S1.json S2.json S3.json new.json   (Step 3; committed)
+  mock/S1.json S2.json S3.json new.json live.json   (Step 3; committed)
+  scripts/api_check.mjs      (smoke test of the deployed API, called like the browser)
+  src/rules.js rules.test.js (dropdown rules = the API's checks; `npm test`)
   scripts/export_trains.py
   src/main.jsx  App.jsx  api.js  time.js  Register.jsx  Status.jsx  Chart.jsx  styles.css
 ```
@@ -121,7 +123,13 @@ frontend/
 ```powershell
 cd frontend   # create the folder first
 npm create vite@latest . -- --template react
-npm install @aws-sdk/credential-providers @smithy/signature-v4 @smithy/protocol-http @aws-crypto/sha256-js
+npm install @aws-sdk/client-cognito-identity @aws-sdk/credential-provider-cognito-identity @smithy/signature-v4 @smithy/protocol-http @aws-crypto/sha256-js
+```
+
+**Windows Application Control** blocks Rollup's unsigned native add-on (`rollup.win32-x64-msvc.node`), so `package.json` overrides
+Rollup with its WebAssembly build (`"overrides": {"rollup": "npm:@rollup/wasm-node@^4.30.0"}`). Same output, no native file.
+
+```powershell
 ```
 
 1. Delete the Vite demo content: the logo assets and the counter.
@@ -195,7 +203,7 @@ Make **real** responses into mocks, so the mocks can't drift from contract C3:
    It prints each scenario's journey id.
 2. Save each journey as a mock:
    ```
-   python scripts/fogmode_cli.py status <id> > frontend/mock/S1.json
+   python scripts/fogmode_cli.py get <id>     # prints the status code, then the JSON: save the JSON as frontend/mock/S1.json
    ```
    Do the same for S2 and S3.
 3. Write `frontend/mock/new.json` by hand: a copy of S1 with these changes:
@@ -216,7 +224,8 @@ This is the part that is easiest to get wrong. Use this code as it is:
 
 ```js
 // src/api.js
-import { fromCognitoIdentityPool } from "@aws-sdk/credential-providers";
+import { CognitoIdentityClient } from "@aws-sdk/client-cognito-identity";
+import { fromCognitoIdentityPool } from "@aws-sdk/credential-provider-cognito-identity";
 import { SignatureV4 } from "@smithy/signature-v4";
 import { HttpRequest } from "@smithy/protocol-http";
 import { Sha256 } from "@aws-crypto/sha256-js";
@@ -225,7 +234,7 @@ const env = import.meta.env;
 export const MOCK = env.VITE_MOCK === "1";
 const signer = MOCK ? null : new SignatureV4({
   service: "lambda", region: env.VITE_REGION, sha256: Sha256,
-  credentials: fromCognitoIdentityPool({ identityPoolId: env.VITE_IDENTITY_POOL_ID, clientConfig: { region: env.VITE_REGION } }),
+  credentials: fromCognitoIdentityPool({ identityPoolId: env.VITE_IDENTITY_POOL_ID, client: new CognitoIdentityClient({ region: env.VITE_REGION }) }),
 });
 
 // One random key per browser (contract C3): 24 random bytes = 32 base64url characters. Losing it loses access to its journeys.
@@ -257,7 +266,7 @@ export async function api(method, path, body) {
 
 const mocks = import.meta.glob("../mock/*.json", { eager: true, import: "default" });
 async function mock(method, path) {
-  if (method === "POST") return { journey_id: "S3", leg2_journey_date: "2026-01-19", email: "pending" };
+  if (method === "POST") return { journey_id: "live", leg2_journey_date: "2026-01-22", email: "pending" };
   if (method === "DELETE") return null;
   const id = path.split("/").pop();
   const m = mocks[`../mock/${id}.json`];
@@ -275,7 +284,7 @@ export const hhmm = (iso) => (iso ? `${iso.slice(11, 16)} IST` : "–");
 export const day = (iso) => (iso ? new Date(iso.slice(0, 10) + "T00:00:00Z").toLocaleDateString("en-IN", { day: "numeric", month: "short", timeZone: "UTC" }) : "–");
 ```
 
-**Done when:** in mock mode, `#/journey/S1`, `#/journey/S2`, `#/journey/S3` and `#/journey/new` each load their JSON.
+**Done when:** in mock mode, `#/journey/S1`, `S2`, `S3`, `new` and `live` (S3 mid-journey, AT RISK) each load their JSON.
 
 ### Step 5: the register form (`#/`)
 
@@ -383,6 +392,10 @@ Show these from the GET response (field names are as in contract C3):
 
 ## 6. Host it on AWS: S3 + CloudFront (Step 8)
 
+**Done (19 Dec): https://d2ip5vbycp9nkk.cloudfront.net** (bucket `fogguard-frontendbucket-gkmcdmlrdg5l`, distribution
+`E1OF83Q0ROK2W0`, both also stack outputs). Checked: HTTPS 200, http → https 301, the bucket URL 403, and the fog demo,
+register, status and cancel from the hosted page. The sections below record how it was built.
+
 ### 6a. Add to `template.yaml`
 
 Add the resources under `Resources:` and the outputs under `Outputs:`. Don't change anything else.
@@ -452,30 +465,16 @@ Outputs:
     Value: !Sub "https://${FrontendCdn.DomainName}"
 ```
 
-### 6b. Let CORS accept both origins
+### 6b. CORS (as deployed, 19 Dec)
 
-Today `AllowedOrigin` takes one origin. Change it so local development keeps working after hosting:
+The API's CORS reads the CloudFront address from the stack itself, so there is no parameter and no second round:
+`AllowOrigins: ["http://localhost:5173", !Sub "https://${FrontendCdn.DomainName}"]`. (A first attempt with a
+`CommaDelimitedList` parameter didn't work: for an existing stack SAM keeps a parameter's previous value, not its new
+`Default`, so CORS silently stayed localhost-only.)
 
-```yaml
-  AllowedOrigin:
-    Type: CommaDelimitedList
-    Default: http://localhost:5173
-    Description: The frontend's origins (CORS), comma-separated. Vite dev server + the CloudFront FrontendUrl.
-```
-Then in `JourneyApiFn` → `Cors`, change `AllowOrigins: [!Ref AllowedOrigin]` to `AllowOrigins: !Ref AllowedOrigin`.
+### 6c. Deploy
 
-### 6c. Deploy (two rounds, because the CloudFront URL is only known after the first)
-
-```powershell
-powershell -File scripts/deploy.ps1     # build_lambda + validate + sam build + sam deploy, with the fogguard-auto profile
-```
-
-1. **Round 1** creates the bucket and the distribution. CloudFront takes about 5–10 minutes. Read `FrontendUrl` from the stack outputs; it looks like `https://d1234abcd.cloudfront.net`.
-2. **Round 2:** set the parameter's `Default` in `template.yaml` to `http://localhost:5173,https://d1234abcd.cloudfront.net`, then run the same commands again.
-   - Put the URL in the `Default`, not in `--parameter-overrides`. A later deploy that forgets the override would quietly reset CORS to localhost only.
-   - **Always run `sam build` after changing `template.yaml`**, or SAM says "No changes to deploy".
-
-**If deploy fails** with "Your account must be verified before you can add new CloudFront resources", the account is new. Open an AWS Support case: *Account and billing → Service limit → CloudFront*. Retry when AWS answers. Don't host anywhere else.
+`powershell -File scripts/deploy.ps1` (add `-Demo` to keep the demo loop running). One round.
 
 ### 6d. Upload the site
 
@@ -486,7 +485,7 @@ aws s3 sync dist s3://<FrontendBucketName> --delete
 aws cloudfront create-invalidation --distribution-id <FrontendDistributionId> --paths "/*"
 ```
 
-- The build reads `.env.local`. Make sure it has `VITE_MOCK=0`, or the hosted site shows mock data.
+- The build reads `.env.local`. Build with `$env:VITE_MOCK="0"; npm run build` (an environment variable beats `.env.local`), or the hosted site shows sample data.
 - Run the invalidation after every upload, or CloudFront keeps serving the old `index.html` for up to a day.
 
 **Done when:**
@@ -500,6 +499,13 @@ aws cloudfront create-invalidation --distribution-id <FrontendDistributionId> --
 ---
 
 ## 7. Driving the replay and the demo (Step 9)
+
+**For judging: the demo loop (built, 19 Dec).** `powershell -File scripts/deploy.ps1 -Demo` turns on the EventBridge
+Scheduler: every real minute the clock moves 5 replay minutes through 22 Jan 07:45–10:45 (scenario S3), then starts
+again, about 36 minutes a round. The home page shows the moving replay clock and a **Try the fog demo** button that fills
+in S3; email is optional, and every alert shows on the status page with its full text. A journey from an earlier round
+offers "Follow it again from the start". Turn it off with a plain `deploy.ps1` (it fights `replay_fast.py` and manual
+ticks). Checked live in a browser on 19 Dec: register → "Risk rising" 87% → next tick "At risk", alert, plan B 15003.
 
 **How the replay works:**
 - The app replays 19 Jan – 7 Feb 2026 on **one shared clock**.
@@ -570,7 +576,7 @@ These were wrong in the older docs and are now fixed there. They're listed so no
 | member4.md task 4: "alert line at 0.50" | The alert threshold is **0.6** (`config/params.json` → `policy.theta_alert`), read from trains.json |
 | member4.md task 6: demo driver | Marked done (`pick_demo.py`, `replay_fast.py`) |
 | README status table: Phase 7 "Not started" | Deployed |
-| member3.md task 11: "redeploy with `AllowedOrigin` = that URL" | Keep localhost too: a comma-separated list (§6b) |
+| member3.md task 11: "redeploy with `AllowedOrigin` = that URL" | Done without a parameter: CORS reads the CloudFront address from the stack (§6b) |
 
 If you still find a conflict, this file wins; fix the older doc in the same pull request.
 

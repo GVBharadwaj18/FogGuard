@@ -23,7 +23,7 @@ Train delay prediction and connection-risk alerts for Indian Railways, built for
 | 7 | AWS app | Done: deployed (stack `fogguard`, ap-south-1), 54 tests pass |
 | 8 | Demo, tests, documentation | Demo driver done (S1/S2/S3 pass on the stack); frontend and final README next: **[NEXT_STEPS.md](NEXT_STEPS.md)** |
 
-Phase 7 is deployed (ap-south-1) and Phase 8's demo runs: `eval/pick_demo.py` picks S1/S2/S3 from the test period and `scripts/replay_fast.py --assert` passes all three twice in a row on the deployed stack. The frontend is still to do: [NEXT_STEPS.md](NEXT_STEPS.md) is the step-by-step plan.
+Phase 7 is deployed (ap-south-1) and Phase 8's demo runs: `eval/pick_demo.py` picks S1/S2/S3 from the test period and `scripts/replay_fast.py --assert` passes all three twice in a row on the deployed stack. The frontend is built and hosted at https://d2ip5vbycp9nkk.cloudfront.net; [NEXT_STEPS.md](NEXT_STEPS.md) lists what is left.
 
 ## Data (not in this repo)
 
@@ -65,12 +65,15 @@ python scripts/build_replay.py           # test-period reports to S3, one file p
 python scripts/fogmode_cli.py register --email you@example.com --date 2026-01-25 --leg1 <train> --leg2 <train> --dest <code>
 #   confirm the SNS subscription email, then drive the replay:
 python scripts/fogmode_cli.py tick --set-clock 2026-01-25T06:00:00+05:30
-python scripts/fogmode_cli.py tick       # +5 replay minutes; or deploy with ScheduleState=ENABLED for one tick a minute
+python scripts/fogmode_cli.py tick       # +5 replay minutes; or deploy.ps1 -Demo for the self-running demo loop
 python eval/pick_demo.py                 # demo scenarios S1/S2/S3 -> build/demo_scenarios.json
 python scripts/replay_fast.py --email you@example.com --assert   # replays all three on the stack (2–6 min each)
 ```
 
 Deployed so far: stack `fogguard` in ap-south-1. Notes:
+- **Demo loop (for judging):** `powershell -File scripts/deploy.ps1 -Demo` turns on the 1-minute scheduler, which replays
+  the foggy morning of 22 Jan (07:45–10:45, scenario S3) over and over, and the site shows a "Try the fog demo" button.
+  A deploy without `-Demo` turns it off. While it runs, `replay_fast.py` refuses to start (both would move the clock).
 - **One command:** `powershell -File scripts/deploy.ps1` (build_lambda, validate, sam build, sam deploy). Redeploy only
   when `functions/`, `fogmode/`, `model/`, `config/` or `template.yaml` change; an expired login never needs a redeploy.
 - **`aws login` + Windows Application Control:** SAM and boto3 need the `awscrt` DLL to read an `aws login` session, and
@@ -83,6 +86,30 @@ Deployed so far: stack `fogguard` in ap-south-1. Notes:
   $env:AWS_DEFAULT_REGION="ap-south-1"`, then run `sam deploy` / the scripts without `--profile`.
 - **No reserved concurrency:** new accounts have a Lambda limit of 10, and AWS refuses any reservation then. Duplicate or
   overlapping ticks are still safe: CLOCK and journey writes are conditional (`version`, `last_eval_ts`).
+
+## Frontend (`frontend/`)
+
+**Live: https://d2ip5vbycp9nkk.cloudfront.net** (press "Try the fog demo" while the demo loop runs).
+
+A static React page served from S3 + CloudFront: register a two-train journey through Kanpur Central, then watch its
+risk, both trains' expected times, plan B and the alerts sent. Built and tested against the deployed API; the full plan
+and the design choices are in [NEXT_STEPS.md](NEXT_STEPS.md).
+
+```powershell
+cd frontend
+npm install
+# frontend/.env.local (not committed): VITE_MOCK=1 for sample data, or 0 with the stack's ApiUrl and IdentityPoolId:
+#   VITE_MOCK=0  VITE_API_URL=<ApiUrl>  VITE_IDENTITY_POOL_ID=<IdentityPoolId>  VITE_REGION=ap-south-1
+npm run dev                                  # http://localhost:5173 (CORS allows it and the CloudFront site)
+npm test                                     # dropdown rules = the API's journey checks
+node scripts/api_check.mjs <confirmed email> # the deployed API, called exactly as the browser calls it
+# publish: build against the real API, upload, clear the CDN cache (ids are stack outputs)
+$env:VITE_MOCK="0"; npm run build
+aws s3 sync dist s3://<FrontendBucketName> --delete
+aws cloudfront create-invalidation --distribution-id <FrontendDistributionId> --paths "/*"
+```
+
+Hosting: waiting for AWS to verify the account for CloudFront (NEXT_STEPS.md §6).
 
 ## Layout
 

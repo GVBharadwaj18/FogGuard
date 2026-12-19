@@ -9,11 +9,15 @@ Parameters:
     Type: String
     Default: DISABLED
     AllowedValues: [ENABLED, DISABLED]
-    Description: The 1-minute replay tick. Off by default; scripts/replay_fast.py drives the demo without it.
-  AllowedOrigin:
+    Description: The 1-minute replay tick that loops the demo morning (DemoLoopStart-End). Off by default, so it doesn't fight scripts/replay_fast.py; scripts/deploy.ps1 -Demo turns it on.
+  DemoLoopStart:
     Type: String
-    Default: http://localhost:5173
-    Description: The frontend's origin (CORS). The Vite dev server by default; set the hosted URL when it exists.
+    Default: "2026-01-22T07:45:00+05:30"
+    Description: Start of the replay the scheduler loops (demo scenario S3, build/demo_scenarios.json). frontend/src/Register.jsx DEMO must match.
+  DemoLoopEnd:
+    Type: String
+    Default: "2026-01-22T10:45:00+05:30"
+    Description: End of the loop; S3 is MISSED at 10:20, so the loop shows the whole story.
 
 Globals:
   Function:
@@ -83,16 +87,31 @@ Resources:
     Type: AWS::SQS::Queue
     Properties: {QueueName: fogmode-dlq, MessageRetentionPeriod: 1209600}
 
+  DeadLetterQueuePolicy:  # the fogmode-evaluate rule puts events it could not deliver here
+    Type: AWS::SQS::QueuePolicy
+    Properties:
+      Queues: [!Ref DeadLetterQueue]
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: {Service: events.amazonaws.com}
+            Action: sqs:SendMessage
+            Resource: !GetAtt DeadLetterQueue.Arn
+            Condition: {ArnEquals: {"aws:SourceArn": !Sub "arn:aws:events:${AWS::Region}:${AWS::AccountId}:rule/fogmode-bus/fogmode-evaluate"}}
+
   JourneyApiFn:
     Type: AWS::Serverless::Function
     Properties:
       Handler: functions.journey_api.app.handler
       LoggingConfig: {LogGroup: !Ref JourneyApiFnLogs}
       Timeout: 15
+      Environment:
+        Variables: {MODEL_ID: apac.amazon.nova-lite-v1:0}  # GET /explain; the profile routes to APAC regions
       FunctionUrlConfig:
         AuthType: AWS_IAM
         Cors:
-          AllowOrigins: [!Ref AllowedOrigin]
+          AllowOrigins: ["http://localhost:5173", !Sub "https://${FrontendCdn.DomainName}"]  # Vite dev server + the hosted site
           AllowMethods: [GET, POST, DELETE]
           AllowHeaders: [content-type, authorization, x-amz-date, x-amz-security-token, x-amz-content-sha256, x-fogguard-owner]
           MaxAge: 300
@@ -101,6 +120,11 @@ Resources:
         - Statement:
             - {Effect: Allow, Action: sns:Subscribe, Resource: !Ref Topic}
             - {Effect: Allow, Action: sns:GetSubscriptionAttributes, Resource: [!Ref Topic, !Sub "${Topic}:*"]}  # AWS checks it on the topic
+            - Effect: Allow  # Bedrock only rewords the status facts (GET /journeys/{id}/explain)
+              Action: bedrock:InvokeModel
+              Resource:
+                - !Sub "arn:aws:bedrock:${AWS::Region}:${AWS::AccountId}:inference-profile/apac.amazon.nova-lite-v1:0"
+                - "arn:aws:bedrock:*::foundation-model/amazon.nova-lite-v1:0"
 
   # Browser access (member3.md task 8): Cognito guest credentials whose role may only call JourneyApiFn's URL. Function URLs
   # don't pass the Cognito identity on, so each browser also sends its own random owner key (x-fogguard-owner).
@@ -169,13 +193,19 @@ Resources:
         - DynamoDBCrudPolicy: {TableName: !Ref Table}
         - S3ReadPolicy: {BucketName: !Ref ReplayBucket}
         - EventBridgePutEventsPolicy: {EventBusName: !Ref Bus}
+        - SQSSendMessagePolicy: {QueueName: !GetAtt DeadLetterQueue.QueueName}
       Events:
         Tick:
           Type: ScheduleV2
           Properties:
             ScheduleExpression: rate(1 minute)
             State: !Ref ScheduleState
-            Input: '{"advance_min": 5, "tick_id": "<aws.scheduler.execution-id>"}'
+            Input: !Sub '{"advance_min": 5, "tick_id": "<aws.scheduler.execution-id>", "loop": ["${DemoLoopStart}", "${DemoLoopEnd}"]}'
+            RetryPolicy: {MaximumRetryAttempts: 0}  # a missed tick is replaced by the next one a minute later
+      EventInvokeConfig:  # no retry: an old tick retried after a newer one would move the clock twice
+        MaximumRetryAttempts: 0
+        DestinationConfig:
+          OnFailure: {Type: SQS, Destination: !GetAtt DeadLetterQueue.Arn}
 
   EvaluateFn:
     Type: AWS::Serverless::Function
@@ -186,6 +216,12 @@ Resources:
       MemorySize: 2048
       Policies:
         - DynamoDBCrudPolicy: {TableName: !Ref Table}
+        - SQSSendMessagePolicy: {QueueName: !GetAtt DeadLetterQueue.QueueName}
+      EventInvokeConfig:  # retries are safe: journeys already evaluated for the tick are skipped
+        MaximumRetryAttempts: 2
+        MaximumEventAgeInSeconds: 900
+        DestinationConfig:
+          OnFailure: {Type: SQS, Destination: !GetAtt DeadLetterQueue.Arn}
       Events:
         TickIngested:
           Type: EventBridgeRule
@@ -195,6 +231,8 @@ Resources:
             Pattern:
               source: [fogmode.ingest]
               detail-type: [TickIngested]
+            RetryPolicy: {MaximumRetryAttempts: 4, MaximumEventAgeInSeconds: 900}  # when EventBridge can't reach EvaluateFn
+            DeadLetterConfig: {Arn: !GetAtt DeadLetterQueue.Arn}
 
   NotifyFn:
     Type: AWS::Serverless::Function
@@ -277,7 +315,66 @@ Resources:
       ComparisonOperator: GreaterThanThreshold
       TreatMissingData: notBreaching
 
+  # Frontend (NEXT_STEPS.md §6): a private bucket, served only through CloudFront (Origin Access Control), HTTPS only
+  FrontendBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      PublicAccessBlockConfiguration: {BlockPublicAcls: true, BlockPublicPolicy: true, IgnorePublicAcls: true, RestrictPublicBuckets: true}
+      BucketEncryption:
+        ServerSideEncryptionConfiguration: [{ServerSideEncryptionByDefault: {SSEAlgorithm: AES256}}]
+
+  FrontendOAC:
+    Type: AWS::CloudFront::OriginAccessControl
+    Properties:
+      OriginAccessControlConfig:
+        Name: !Sub "${AWS::StackName}-frontend"
+        OriginAccessControlOriginType: s3
+        SigningBehavior: always
+        SigningProtocol: sigv4
+
+  FrontendCdn:
+    Type: AWS::CloudFront::Distribution
+    Properties:
+      DistributionConfig:
+        Enabled: true
+        DefaultRootObject: index.html
+        PriceClass: PriceClass_200            # includes India
+        HttpVersion: http2
+        Origins:
+          - Id: site
+            DomainName: !GetAtt FrontendBucket.RegionalDomainName
+            OriginAccessControlId: !GetAtt FrontendOAC.Id
+            S3OriginConfig: {OriginAccessIdentity: ""}
+        DefaultCacheBehavior:
+          TargetOriginId: site
+          ViewerProtocolPolicy: redirect-to-https
+          CachePolicyId: 658327ea-f89d-4fab-a63d-7e88639e58f6   # AWS managed policy "CachingOptimized"
+          Compress: true
+
+  FrontendBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket: !Ref FrontendBucket
+      PolicyDocument:
+        Statement:
+          - Effect: Allow
+            Principal: {Service: cloudfront.amazonaws.com}
+            Action: s3:GetObject
+            Resource: !Sub "${FrontendBucket.Arn}/*"
+            Condition: {StringEquals: {"AWS:SourceArn": !Sub "arn:aws:cloudfront::${AWS::AccountId}:distribution/${FrontendCdn}"}}
+          - Effect: Deny
+            Principal: "*"
+            Action: "s3:*"
+            Resource: [!GetAtt FrontendBucket.Arn, !Sub "${FrontendBucket.Arn}/*"]
+            Condition: {Bool: {"aws:SecureTransport": "false"}}
+
 Outputs:
+  FrontendBucketName:
+    Value: !Ref FrontendBucket
+  FrontendDistributionId:
+    Value: !Ref FrontendCdn
+  FrontendUrl:
+    Value: !Sub "https://${FrontendCdn.DomainName}"
   ApiUrl:
     Value: !GetAtt JourneyApiFnUrl.FunctionUrl
   ReplayBucket:
