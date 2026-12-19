@@ -27,9 +27,9 @@ been skipping because `moto` was not installed: run `pip install -r requirements
 | F3 | Medium (security) | `model/b1_tables.pkl` was committed and loaded with `pickle.load`. Loading a pickle can run any code, and model files get passed between teammates. The file itself was inspected without loading it and is benign (pandas/numpy only). | **Fixed:** stored as `model/b1_{pair,type_bucket,bucket}.parquet`. B1 predictions identical on all 202,221 val rows |
 | F4 | **High (model)** | On test the shipped LGBM-V2 is **not reliably better than B1**: MAE 30.9 vs 31.5 (+2.0%), 95% bootstrap interval over test dates **[−4.6%, +6.6%]**, worse than B1 on 11 of 20 days. On CNB targets (what the app uses): +3.2% [−3.8%, +7.8%]. B1 also has higher category accuracy on test (0.649 vs 0.609). | Open: see §3 |
 | F5 | Medium (model) | The ship gate (≥ 10% better than the best baseline) is met by a point estimate only. On validation the gain is +12.1% but its 95% interval is [+2.4%, +19.0%]; on CNB targets [−0.8%, +16.4%]. One 18-day validation window both early-stops the models and decides the gates, so the gain is optimistic. | Open: see §3 |
-| F6 | Low (model) | q10–q90 coverage is 76.7% on test (target 80%, accepted 75–85%). It passes, but at the low edge: intervals are a little narrow, so `p_miss` is slightly overconfident. | Open: see §3 |
+| F6 | Low (model) | q10–q90 coverage is 76.7% on test (target 80%, accepted 75–85%). It passes, but at the low edge: intervals are a little narrow, so `p_miss` is slightly overconfident. | **Fixed (19 Dec):** split conformal on validation widens q10/q90 by 0.57 min each side (`meta.json` `interval_widen_min`; the median is unchanged). Validation 78.4% → 80.0%; **test 76.7% → 79.1%** (fog rows 77.9%, clear 79.3%). Applied in Lambda and the backtest; tested in `test_parity.py` |
 | F7 | Low (process) | The "challenger must beat LightGBM by ≥ 1%" rule was added after seeing the XGBoost near-tie (the report says so). Harmless here (0.1% gap), but rules should be fixed before results. | Noted |
-| F8 | Low (repro) | `train/export.py` and `compare_models.py` read `model/lgbm_v2_q*.txt`, which are untracked. A fresh clone cannot re-export. Running `python train/export.py` directly would also fail on its new import. | Import fixed. **Commit `model/lgbm_v*_q*.txt`** (≤ 6 MB each) |
+| F8 | Low (repro) | `train/export.py` and `compare_models.py` read `model/lgbm_v2_q*.txt`, which are untracked. A fresh clone cannot re-export. Running `python train/export.py` directly would also fail on its new import. | **Fixed:** import fixed and `model/lgbm_v*_q*.txt` committed |
 
 ## 3. Recommended before the next step
 
@@ -40,5 +40,5 @@ been skipping because `moto` was not installed: run `pip install -r requirements
    to add.
 2. **Until then, keep B1 as a first-class fallback**: the app already falls back to it when an input is out of range. It
    is as good as the model on the test period.
-3. **F6: widen q10/q90 by a constant fitted on validation** (split conformal), and report the coverage it gives on test.
+3. ~~F6: widen q10/q90 by a constant fitted on validation~~ Done (see F6).
 4. Do not re-tune anything on the test set: it has now been looked at.

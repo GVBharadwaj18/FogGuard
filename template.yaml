@@ -87,6 +87,7 @@ Resources:
     Type: AWS::Serverless::Function
     Properties:
       Handler: functions.journey_api.app.handler
+      LoggingConfig: {LogGroup: !Ref JourneyApiFnLogs}
       Timeout: 15
       FunctionUrlConfig:
         AuthType: AWS_IAM
@@ -142,10 +143,28 @@ Resources:
       IdentityPoolId: !Ref IdentityPool
       Roles: {unauthenticated: !GetAtt GuestRole.Arn}
 
+  # Logs kept 14 days (Lambda's own /aws/lambda/* groups keep them forever). One group per function, made by the stack.
+  JourneyApiFnLogs:
+    Type: AWS::Logs::LogGroup
+    Properties: {LogGroupName: !Sub "/${AWS::StackName}/JourneyApiFn", RetentionInDays: 14}
+
+  IngestFnLogs:
+    Type: AWS::Logs::LogGroup
+    Properties: {LogGroupName: !Sub "/${AWS::StackName}/IngestFn", RetentionInDays: 14}
+
+  EvaluateFnLogs:
+    Type: AWS::Logs::LogGroup
+    Properties: {LogGroupName: !Sub "/${AWS::StackName}/EvaluateFn", RetentionInDays: 14}
+
+  NotifyFnLogs:
+    Type: AWS::Logs::LogGroup
+    Properties: {LogGroupName: !Sub "/${AWS::StackName}/NotifyFn", RetentionInDays: 14}
+
   IngestFn:
     Type: AWS::Serverless::Function
     Properties:
       Handler: functions.ingest.app.handler
+      LoggingConfig: {LogGroup: !Ref IngestFnLogs}
       Policies:
         - DynamoDBCrudPolicy: {TableName: !Ref Table}
         - S3ReadPolicy: {BucketName: !Ref ReplayBucket}
@@ -162,6 +181,7 @@ Resources:
     Type: AWS::Serverless::Function
     Properties:
       Handler: functions.evaluate.app.handler
+      LoggingConfig: {LogGroup: !Ref EvaluateFnLogs}
       Timeout: 120
       MemorySize: 2048
       Policies:
@@ -180,6 +200,7 @@ Resources:
     Type: AWS::Serverless::Function
     Properties:
       Handler: functions.notify.app.handler
+      LoggingConfig: {LogGroup: !Ref NotifyFnLogs}
       Timeout: 30
       Policies:
         - DynamoDBCrudPolicy: {TableName: !Ref Table}

@@ -64,11 +64,17 @@ This file is the work plan for the last part of the project. Follow it top to bo
 - **Node.js 20 LTS or newer**: run `node -v` to check.
 - The AWS CLI, logged in to the project account with `aws login --profile fogguard`.
 
-**On Windows**, run this line in every new PowerShell terminal before any AWS, SAM or Python AWS command. It's the README "Deploy" workaround for Windows blocking the `awscrt` DLL:
-```powershell
-$c = aws configure export-credentials --profile fogguard --format process | ConvertFrom-Json; $env:AWS_ACCESS_KEY_ID=$c.AccessKeyId; $env:AWS_SECRET_ACCESS_KEY=$c.SecretAccessKey; $env:AWS_SESSION_TOKEN=$c.SessionToken; $env:AWS_DEFAULT_REGION="ap-south-1"
+**Credentials that renew themselves (once per machine).** Add this profile to `~/.aws/config`. It's the README "Deploy" fix for Windows blocking the `awscrt` DLL:
+```ini
+[profile fogguard-auto]
+credential_process = "C:\Program Files\Amazon\AWSCLIV2\aws.exe" configure export-credentials --profile fogguard --format process
+region = ap-south-1
 ```
-The keys last about 1 hour. Run the line again when you see "ExpiredToken".
+Then, in each new terminal, run `$env:AWS_PROFILE="fogguard-auto"` (PowerShell) before any SAM or Python AWS command.
+
+- The short-lived keys renew themselves.
+- **Only the `aws login` session itself ends** (after some hours). Then run `aws login --profile fogguard` again; nothing needs redeploying.
+- The deployed app never uses your login, so it keeps running when your session ends.
 
 **Get the stack outputs** (you need `ApiUrl` and `IdentityPoolId`):
 ```powershell
@@ -277,7 +283,7 @@ export const day = (iso) => (iso ? new Date(iso.slice(0, 10) + "T00:00:00Z").toL
 
 | Field | Options | Rule (same as the API's check) |
 |---|---|---|
-| Date | A date input, limited to `replay.first` … `replay.last` (19 Jan – 7 Feb 2026) | — |
+| Date | A date input, limited to `replay.first` … `replay.last` (19 Jan – 7 Feb 2026) | Label it "Date leg 1 starts its run". This is `journey_date` in the API: leg 1's start date, which can be the day before it reaches Kanpur |
 | Leg 1 train (arrives at Kanpur) | Trains with `cnb_arr_min != null` and the date in `run_dates` | Show "12180 – NAME, arr 10:45" |
 | Leg 2 train (departs Kanpur) | Trains other than leg 1, with `cnb_dep_min != null`, for which some offset `k` in [+1, 0, −1, −2] days works (see below) | Show "14110 – NAME, dep 11:05 · change time 20 min" |
 | Destination | Leg 2's `after_cnb` | Show "BZM – station name" |
@@ -344,7 +350,7 @@ Show these from the GET response (field names are as in contract C3):
 **Done when** each mock renders correctly:
 - `#/journey/S1` shows ENDED · CONNECTED, with no emails.
 - `S2` shows AT_RISK then RECOVERED.
-- `S3` shows MISSED, with plan B 12424.
+- `S3` shows MISSED, with a plan B card.
 - `new` shows the waiting state.
 
 ---
@@ -354,13 +360,13 @@ Show these from the GET response (field names are as in contract C3):
 1. Set `VITE_MOCK=0` in `.env.local` and restart `npm run dev`.
 2. Set the clock before a journey you want to test, for example S3's start (§7):
    ```
-   python scripts/fogmode_cli.py tick --set-clock 2026-01-19T12:15:00+05:30
+   python scripts/fogmode_cli.py tick --set-clock 2026-01-22T07:45:00+05:30
    ```
 3. Register S3 in the browser:
-   - date 2026-01-19;
-   - leg 1 14117;
-   - leg 2 12368;
-   - destination DDU;
+   - date 2026-01-21 (leg 1's start date; it reaches Kanpur on the 22nd);
+   - leg 1 12312;
+   - leg 2 12488;
+   - destination PRYJ;
    - STANDARD;
    - a test email you can open.
 4. Run a few ticks (§7) and watch the page update.
@@ -461,8 +467,7 @@ Then in `JourneyApiFn` → `Cors`, change `AllowOrigins: [!Ref AllowedOrigin]` t
 ### 6c. Deploy (two rounds, because the CloudFront URL is only known after the first)
 
 ```powershell
-# credentials line from §3 first
-$env:SAM_CLI_TELEMETRY=0; python scripts/build_lambda.py; sam validate --lint; sam build; sam deploy --stack-name fogguard --resolve-s3 --capabilities CAPABILITY_IAM --region ap-south-1 --no-confirm-changeset --no-fail-on-empty-changeset
+powershell -File scripts/deploy.ps1     # build_lambda + validate + sam build + sam deploy, with the fogguard-auto profile
 ```
 
 1. **Round 1** creates the bucket and the distribution. CloudFront takes about 5–10 minutes. Read `FrontendUrl` from the stack outputs; it looks like `https://d1234abcd.cloudfront.net`.
@@ -501,10 +506,10 @@ aws cloudfront create-invalidation --distribution-id <FrontendDistributionId> --
 - The browser cannot move the clock; only the scripts can.
 - Each tick moves the clock 5 replay minutes. It evaluates every active journey and sends due emails.
 
-| Action | Command (repo root, credentials line first) |
+| Action | Command (repo root, `$env:AWS_PROFILE="fogguard-auto"` first) |
 |---|---|
 | See the clock | Any journey's `as_of` on the status page |
-| Jump the clock | `python scripts/fogmode_cli.py tick --set-clock 2026-01-19T12:15:00+05:30` |
+| Jump the clock | `python scripts/fogmode_cli.py tick --set-clock 2026-01-22T07:45:00+05:30` |
 | One tick (+5 min) | `python scripts/fogmode_cli.py tick` |
 | Many ticks | `1..90 \| % { python scripts/fogmode_cli.py tick; Start-Sleep 2 }` (90 ticks = 7.5 replay hours) |
 | Run the 3 scenarios by script | `python scripts/replay_fast.py --email <confirmed address> --assert` |
@@ -513,14 +518,19 @@ aws cloudfront create-invalidation --distribution-id <FrontendDistributionId> --
 - **Journeys that have already ended stay ended.** Register again for a fresh copy: a cancelled journey can be registered again; for a finished one, use another browser profile.
 - `replay_fast.py` registers through the CLI, with your AWS identity, so its journeys **don't appear in the browser**. For a browser demo, register in the page and drive the clock with `tick`.
 
-**The demo, about 5 minutes (scenario S3, the missed connection with plan B):**
+**The demo, about 5 minutes (scenario S3, a missed connection in dense fog, with plan B):**
+
+S3 is the backtest's first test-period journey of this kind with fog on leg 1's route (`eval/pick_demo.py`): 12312 NETAJI EXPRESS reaches Kanpur Central late in fog, and the passenger misses 12488 SEEMANCHAL EXP (14:15) on 22 Jan 2026. On the deployed stack the run gave:
+- **07:50 replay time:** AT_RISK, 81%. The email says *"Dense fog on its route: visibility 80 m near Shikohabad Jn"*, with plan B 15003 CHAURICHAURAEXP (17:00, 93% catchable).
+- **10:20:** MISSED, 96%, with plan B 12398 MAHABODHI EXP (18:00, 94% catchable).
+
 1. **Before the audience arrives:**
    1. Confirm the demo email's SNS subscription (`email` shows `confirmed`).
-   2. Set the clock: `tick --set-clock 2026-01-19T12:15:00+05:30`.
-2. **On `FrontendUrl`:** register 2026-01-19, 14117 → 12368, destination DDU, STANDARD, the demo email.
-3. **Start the tick loop.** The page shows `p_miss` rising past the 60% line.
-4. **The AT_RISK email arrives**, with plan B 12424 DBRT RAJDHANI. Show it in the inbox.
-5. **Keep ticking until about 19:15 replay time:** state ENDED · MISSED, and the MISSED email arrives.
+   2. Set the clock: `tick --set-clock 2026-01-22T07:45:00+05:30`.
+2. **On `FrontendUrl`:** register date 2026-01-21, 12312 → 12488, destination PRYJ, STANDARD, the demo email.
+3. **Start the tick loop:** `1..35 | % { python scripts/fogmode_cli.py tick; Start-Sleep 2 }`. The page shows `p_miss` rising past the 60% line.
+4. **The AT_RISK email arrives** with the fog line and plan B. Show it in the inbox.
+5. **Around 10:20 replay time:** state ENDED · MISSED, and the MISSED email arrives.
 6. **Optional:** S2, the risk that recovers. Set the clock to `2026-01-19T04:40:00+05:30` and register 12180 → 14110, destination BZM.
 
 Record a backup screen recording of a full dry run. Store it in the project's private S3 bucket or on a team drive, not in git.
@@ -540,26 +550,29 @@ Update `README.md`:
 3. **Results:** the test-set numbers from `reports/model_report.md` and `reports/backtest_report.md`, including the honest ones:
    - on the test period the model is only slightly better than the B1 baseline (+2%);
    - it gains most in fog (+16%);
-   - q10–q90 coverage is 76.7% against an 80% target.
-4. **Limitations:** design.md §10 in plain words, plus these three:
+   - q10–q90 coverage on test is 79.1% (80% target), after the validation calibration in `reports/test_review.md` F6.
+4. **Limitations:** design.md §10 in plain words, plus these two:
    - the replay clock is shared;
-   - the API URL has no rate limit (AWS WAF would add one for a public launch);
-   - CloudWatch logs are kept forever.
+   - the API URL has no rate limit (AWS WAF would add one for a public launch).
 5. **Data validation summary:** move it in from `docs/DATA_VALIDATION.md`.
 
 **Done when:** every team member has reviewed it.
 
 ---
 
-## 9. Corrections to older docs (this file wins)
+## 9. Corrections already made to older docs (19 Dec)
 
-| Older text | Correct |
+These were wrong in the older docs and are now fixed there. They're listed so nobody follows an old copy:
+
+| Was | Now |
 |---|---|
-| `docs/team/member4.md` task 2: trains.json "from `routes.parquet`" | `routes.parquet` doesn't exist. Use `eval.backtest.World` (Step 2) |
-| `docs/team/member4.md` task 4: "alert line at 0.50" | The alert threshold is **0.6** (`config/params.json` → `policy.theta_alert`). Read it from trains.json |
-| `docs/team/member4.md` task 6: demo driver | Already done (`pick_demo.py`, `replay_fast.py`) |
-| README status table: Phase 7 "Not started" | Deployed. Fix this in Step 10 |
-| member3.md task 11, "redeploy with `AllowedOrigin` = that URL" | Keep localhost too: make it a comma-separated list (§6b) |
+| member4.md task 2: trains.json "from `routes.parquet`" | `routes.parquet` doesn't exist. It is built with `eval.backtest.World` (Step 2) |
+| member4.md task 4: "alert line at 0.50" | The alert threshold is **0.6** (`config/params.json` → `policy.theta_alert`), read from trains.json |
+| member4.md task 6: demo driver | Marked done (`pick_demo.py`, `replay_fast.py`) |
+| README status table: Phase 7 "Not started" | Deployed |
+| member3.md task 11: "redeploy with `AllowedOrigin` = that URL" | Keep localhost too: a comma-separated list (§6b) |
+
+If you still find a conflict, this file wins; fix the older doc in the same pull request.
 
 ---
 

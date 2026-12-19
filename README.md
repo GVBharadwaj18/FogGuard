@@ -20,10 +20,10 @@ Train delay prediction and connection-risk alerts for Indian Railways, built for
 | 5 | Models and evaluation | Done: LightGBM-V2 ships (val MAE 36.8 vs baseline 41.9), `reports/model_report.md` |
 | 5b | Model comparison | Done: LightGBM, XGBoost, CatBoost, Random Forest; `reports/model_comparison.md` |
 | 6 | Risk, alert policy, backtest | Done: θ_alert 0.6; test: 86% of misses alerted ≥ 30 min ahead, 8% false alarms, `reports/backtest_report.md` |
-| 7 | AWS app | Not started |
-| 8 | Demo, tests, documentation | Not started |
+| 7 | AWS app | Done: deployed (stack `fogguard`, ap-south-1), 54 tests pass |
+| 8 | Demo, tests, documentation | Demo driver done (S1/S2/S3 pass on the stack); frontend and final README next: **[NEXT_STEPS.md](NEXT_STEPS.md)** |
 
-Phase 7 is deployed (ap-south-1) and Phase 8's demo runs: `eval/pick_demo.py` picks S1/S2/S3 from the test period and `scripts/replay_fast.py --assert` passes all three twice in a row on the deployed stack. The frontend is still to do.
+Phase 7 is deployed (ap-south-1) and Phase 8's demo runs: `eval/pick_demo.py` picks S1/S2/S3 from the test period and `scripts/replay_fast.py --assert` passes all three twice in a row on the deployed stack. The frontend is still to do: [NEXT_STEPS.md](NEXT_STEPS.md) is the step-by-step plan.
 
 ## Data (not in this repo)
 
@@ -67,13 +67,18 @@ python scripts/fogmode_cli.py register --email you@example.com --date 2026-01-25
 python scripts/fogmode_cli.py tick --set-clock 2026-01-25T06:00:00+05:30
 python scripts/fogmode_cli.py tick       # +5 replay minutes; or deploy with ScheduleState=ENABLED for one tick a minute
 python eval/pick_demo.py                 # demo scenarios S1/S2/S3 -> build/demo_scenarios.json
-python scripts/replay_fast.py --email you@example.com --assert   # replays all three on the stack (~1 min each)
+python scripts/replay_fast.py --email you@example.com --assert   # replays all three on the stack (2–6 min each)
 ```
 
 Deployed so far: stack `fogguard` in ap-south-1. Notes:
+- **One command:** `powershell -File scripts/deploy.ps1` (build_lambda, validate, sam build, sam deploy). Redeploy only
+  when `functions/`, `fogmode/`, `model/`, `config/` or `template.yaml` change; an expired login never needs a redeploy.
 - **`aws login` + Windows Application Control:** SAM and boto3 need the `awscrt` DLL to read an `aws login` session, and
-  Windows may block it ("An Application Control policy has blocked this file"). Hand them temporary keys from the AWS CLI
-  instead (PowerShell): `$c = aws configure export-credentials --profile fogguard --format process | ConvertFrom-Json;
+  Windows may block it ("An Application Control policy has blocked this file"). Fix (once): add a profile to
+  `~/.aws/config` that asks the AWS CLI for keys and renews them itself:
+  `[profile fogguard-auto]` / `credential_process = "C:\Program Files\Amazon\AWSCLIV2\aws.exe" configure export-credentials --profile fogguard --format process` / `region = ap-south-1`,
+  then `$env:AWS_PROFILE="fogguard-auto"` in each terminal. Re-run `aws login --profile fogguard` when that session ends.
+  The older one-off way (keys last ~15 min): `$c = aws configure export-credentials --profile fogguard --format process | ConvertFrom-Json;
   $env:AWS_ACCESS_KEY_ID=$c.AccessKeyId; $env:AWS_SECRET_ACCESS_KEY=$c.SecretAccessKey; $env:AWS_SESSION_TOKEN=$c.SessionToken;
   $env:AWS_DEFAULT_REGION="ap-south-1"`, then run `sam deploy` / the scripts without `--profile`.
 - **No reserved concurrency:** new accounts have a Lambda limit of 10, and AWS refuses any reservation then. Duplicate or
@@ -109,7 +114,7 @@ Everything that runs is on AWS (one SAM stack, ap-south-1):
 | Amazon EventBridge | Bus and rule (tick → EvaluateFn), Scheduler (1-minute replay tick, off by default) |
 | Amazon SNS | Alert emails |
 | Amazon SQS | Dead-letter queue for failed notifications |
-| Amazon CloudWatch | Logs and 4 alarms |
+| Amazon CloudWatch | Logs (one group per function, kept 14 days) and 4 alarms |
 | AWS CloudFormation / SAM | Deploys all of the above |
 
 ## Data credits

@@ -128,5 +128,6 @@
   },
   "shipped": "LGBM-V2",
   "lgbm_star": "LGBM-V2",
-  "weather_kept": 1.0
+  "weather_kept": 1.0,
+  "interval_widen_min": 0.5683735745305613
 }

@@ -103,4 +103,4 @@ JourneyApiFn Function URL, AWS_IAM auth: the browser signs every request (SigV4,
 
 `DELETE /journeys/{id}` → `204` (no body). A journey that has already ended keeps its real `end_reason`.
 
-Trains for the form's dropdowns come from a static file, not the API: `frontend/public/trains.json`, made by Member 4 from `routes.parquet`.
+Trains for the form's dropdowns come from a static file, not the API: `frontend/public/trains.json`, made by Member 4 with `frontend/scripts/export_trains.py` (NEXT_STEPS.md Step 2).

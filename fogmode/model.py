@@ -70,7 +70,13 @@ def predict_quantiles(model, features):
     if not in_range(model, features):
         return None
     x = vector(model["meta"], features)
-    return tuple(sorted(raw_predict(model["trees"][q], x) for q in ("q10", "q50", "q90")))
+    return widen(model["meta"], sorted(raw_predict(model["trees"][q], x) for q in ("q10", "q50", "q90")))
+
+
+def widen(meta, q):
+    """Sorted (q10, q50, q90) with q10-q90 widened by the validation calibration (train/export.py)."""
+    c = meta.get("interval_widen_min", 0.0)
+    return (q[0] - c, q[1], q[2] + c)
 
 
 def predict_b1(model, train_no, i_station_no, j_station_no, type_code, stops_ahead):

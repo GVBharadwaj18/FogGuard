@@ -394,6 +394,7 @@ Only two kinds of model can ship, because the app needs a range: a LightGBM mode
 - A ~30-line pure-Python tree walker evaluates the dumps, so Lambda needs no ML library.
 - **Parity test:** walker vs `booster.predict` agree within 1e-6 on 1,000 validation rows.
 - **Out-of-range rule:** if any input is outside its training min/max, that prediction falls back to B1.
+- **Interval calibration:** `train/export.py` also stores `interval_widen_min` in `meta.json`: the minutes added below q10 and above q90 so that the range covers 80% of validation rows (split conformal; fitted on validation only, the median is unchanged). `fogmode.model` and the backtest both apply it.
 - **B1 for Lambda:** `train/export.py` also writes `model/b1.json`. It holds B1's quantiles for every (train, i, CNB) pair plus the two fallback tables. It is bundled with EvaluateFn, which only ever predicts delay at CNB.
 
 ### 6.5 Model comparison (Phase 5b)

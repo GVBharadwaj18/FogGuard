@@ -37,6 +37,9 @@ def test_out_of_range_falls_back():
     assert predict_quantiles(M, {**row, "type_code": "NOT-A-TYPE"}) is None
     q = predict_quantiles(M, row)
     assert q is not None and q[0] <= q[1] <= q[2]
+    raw = sorted(raw_predict(M["trees"][k], vector(META, row)) for k in ("q10", "q50", "q90"))
+    c = META["interval_widen_min"]  # the validation calibration is applied on both sides, the median is untouched
+    assert c >= 0 and q == (raw[0] - c, raw[1], raw[2] + c)
 
 
 def test_b1_fallback_always_answers():

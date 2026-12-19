@@ -1,6 +1,7 @@
 """Phase 5. Export the shipped model for Lambda (design.md §6.4).
 
-Writes model/delay_q{10,50,90}.json (LightGBM dump), model/meta.json (features, categories, training ranges, choice)
+Writes model/delay_q{10,50,90}.json (LightGBM dump), model/meta.json (features, categories, training ranges, choice,
+the q10-q90 widening calibrated on validation)
 and model/b1.json (B1 quantiles for every (train, i, CNB) pair plus the two fallback tables).
 Run after train/train_models.py: python train/export.py
 """
@@ -10,6 +11,7 @@ import pathlib
 import sys
 
 import lightgbm as lgb
+import numpy as np
 import pandas as pd
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
@@ -17,6 +19,22 @@ sys.path.insert(0, str(ROOT))
 from train.baselines import load_b1  # noqa: E402
 
 MODEL, P = ROOT / "model", ROOT / "data" / "processed"
+
+
+def widen(feats, choice, ver):
+    """Conformal calibration on validation: minutes to add on each side of q10-q90 so that it covers 80% of val rows."""
+    va = pd.read_parquet(P / "rows_val.parquet")
+    va["type_code"] = pd.Categorical(va.type_code.astype(str), categories=choice["type_code_categories"])
+    p = np.sort(np.column_stack([lgb.Booster(model_file=str(MODEL / f"lgbm_{ver}_{q}.txt")).predict(va[feats])
+                                 for q in ("q10", "q50", "q90")]), axis=1)
+    y = va.label_delta.to_numpy()
+    e = np.maximum(p[:, 0] - y, y - p[:, 2])
+    level = min(1.0, np.ceil(0.8 * (len(e) + 1)) / len(e))
+    c = max(0.0, float(np.quantile(e, level)))
+    cov = ((y >= p[:, 0] - c) & (y <= p[:, 2] + c)).mean()
+    assert cov >= 0.8 - 1e-3, cov
+    print(f"q10-q90 widened by {c:.2f} min each side: val coverage {((y >= p[:, 0]) & (y <= p[:, 2])).mean():.3f} -> {cov:.3f}")
+    return c
 
 
 def main():
@@ -29,7 +47,8 @@ def main():
     tr = pd.read_parquet(P / "rows_train.parquet", columns=[f for f in feats if f != "type_code"])
     ranges = {f: [float(tr[f].min()), float(tr[f].max())] for f in tr.columns}
     meta = {"features": feats, "type_code_categories": choice["type_code_categories"], "ranges": ranges,
-            "shipped": choice["shipped"], "lgbm_star": choice["lgbm_star"], "weather_kept": choice["weather_kept"]}
+            "shipped": choice["shipped"], "lgbm_star": choice["lgbm_star"], "weather_kept": choice["weather_kept"],
+            "interval_widen_min": widen(feats, choice, ver)}
     (MODEL / "meta.json").write_text(json.dumps(meta, indent=2), encoding="utf-8")
 
     b1 = load_b1(MODEL)

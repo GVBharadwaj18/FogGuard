@@ -18,7 +18,7 @@ import pandas as pd
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 from fogmode.features import build_features  # noqa: E402
-from fogmode.model import in_range, load_model, predict_b1  # noqa: E402
+from fogmode.model import in_range, load_model, predict_b1, widen  # noqa: E402
 from fogmode.policy import apply_policy, new_state  # noqa: E402
 from fogmode.quantiles import transfer_minutes  # noqa: E402
 from fogmode.risk import assess, cnb_delay, departure_ts  # noqa: E402
@@ -178,7 +178,7 @@ class Predictor:
         for n, ((k, i, t), f) in enumerate(zip(todo, feats)):
             ok = self.lgbm and in_range(self.m, {**f, "type_code": str(f["type_code"])})
             tr = w.trains[k[0]]
-            self.cache[(k, i, t)] = tuple(pr[n]) if ok else predict_b1(self.m, k[0], i, tr["hub_sn"], tr["type_code"], tr["hub_sn"] - i)
+            self.cache[(k, i, t)] = widen(meta, pr[n]) if ok else predict_b1(self.m, k[0], i, tr["hub_sn"], tr["type_code"], tr["hub_sn"] - i)
 
 
 def prior(world, train_no):

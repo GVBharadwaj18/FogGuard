@@ -1,7 +1,8 @@
 """Phase 8. Pick the demo scenarios from the test period (design.md §9, Phase 8): the first journey, by date, of each kind
     S1 connected with no email;
     S2 AT_RISK then RECOVERED, and the connection was really made;
-    S3 AT_RISK then MISSED, the connection was really missed, and the plan B offered was really catchable.
+    S3 AT_RISK then MISSED, the connection was really missed, the plan B offered was really catchable, and there was fog
+       on leg 1's route when the AT_RISK email went out (this is Fog Mode's showcase).
 Uses the backtest's own replay (eval/backtest.py), so the expected emails are what the app's code decides.
 Writes build/demo_scenarios.json for scripts/replay_fast.py. Run: python eval/pick_demo.py
 """
@@ -26,6 +27,14 @@ KINDS = {
 }
 
 
+def foggy(world, key1, t, fog_m):
+    """Fog (visibility < fog_m) on leg 1's remaining route to CNB at time t: the check behind the email's weather line."""
+    tr, hour = world.trains[key1[0]], int(t) // 3600 * 3600
+    done = [sn for sn, (_, e) in world.reports(world.runs[key1], t).items() if sn <= tr["hub_sn"]]
+    ahead = [sn for sn in tr["stops"] if (max(done) if done else 0) < sn <= tr["hub_sn"]] or [tr["hub_sn"]]
+    return any(world.weather(tr["stops"][sn]["cell_id"], hour)["vis_m"] < fog_m for sn in ahead)
+
+
 def iso(ts):
     return dt.datetime.fromtimestamp(ts, IST).isoformat()
 
@@ -45,6 +54,8 @@ def main():
         chunk = js.iloc[start:start + 200].reset_index(drop=True)
         for j, r in zip(chunk.itertuples(), run_split(world, pred, chunk, [theta])[theta]):
             name = next((n for n, ok in KINDS.items() if n not in found and ok(r)), None)
+            if name == "S3" and not foggy(world, j.key1, r["emails"][0][1], params["weather"]["fog_vis_m"]):
+                name = None
             if not name:
                 continue
             l1 = legs(world, world.runs[j.key1])
