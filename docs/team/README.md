@@ -2,9 +2,9 @@
 
 | Member | Area | Phases (design.md §9) | File |
 |---|---|---|---|
-| 1 | Model training and evaluation | 3 (EDA), 5 | [member1.md](member1.md) |
-| 2 | Core logic: live features, risk, alert policy, backtest | 6, demo picks | [member2.md](member2.md) |
-| 3 | Backend on AWS: SAM, DynamoDB, Lambdas, replay | 7 | [member3.md](member3.md) |
+| 1 (team leader) | Backend on AWS: SAM, DynamoDB, Lambdas, replay; dataset checks and validation | 1, 7 | [member1.md](member1.md) |
+| 2 | Dataset building (with Member 1); delay model: training and evaluation | 1, 3 (EDA), 5 | [member2.md](member2.md) |
+| 3 | Core logic: live features, risk, alert policy, backtest | 6, demo picks | [member3.md](member3.md) |
 | 4 | Frontend, demo and final docs | 8 + frontend | [member4.md](member4.md) |
 
 **Everyone can start today.** The data is ready (`data/processed/`, see [DATA_VALIDATION.md](../DATA_VALIDATION.md)). Each member builds against the contracts below, using a stub or mock where the other side isn't finished.
@@ -26,7 +26,7 @@
 
 ## Contracts between members
 
-### C1. Model files: Member 1 → Members 2 and 3
+### C1. Model files: Member 2 → Members 1 and 3
 
 Written by `train/export.py` into `model/`:
 
@@ -36,13 +36,13 @@ Written by `train/export.py` into `model/`:
 | `meta.json` | `{"model": "LGBM-V3" or "B1", "feature_version": "V3", "features": [...in order...], "categorical": {"type_code": [...], "j_zone": [...]}, "ranges": {"<feature>": [min, max]}, "quantiles": [0.1, 0.5, 0.9]}` |
 | `b1.json` | B1 quantiles of Δ for every (train, i, CNB), plus the two fallback tables (design.md §6.4) |
 
-Plus `fogmode/model.py` (Member 1 owns it):
+Plus `fogmode/model.py` (Member 2 owns it):
 - `load_model(model_dir) -> dict`
 - `predict_quantiles(model, features: dict) -> (q10, q50, q90) | None` returns **None** when any input is outside its training range; the caller then uses B1.
 
-### C2. Core functions: Member 2 → Member 3
+### C2. Core functions: Member 3 → Member 1
 
-All are pure functions taking plain dicts, so Member 3 only converts DynamoDB items to and from these dicts.
+All are pure functions taking plain dicts, so Member 1 only converts DynamoDB items to and from these dicts.
 
 ```text
 SCHED = {"train_no", "type_code", "stops": [{"station_no", "station_code", "distance_km", "sched_min",
@@ -59,9 +59,9 @@ fogmode.risk.select_plan_b(leg1_samples, candidates, params) -> {"train_no", "sc
 fogmode.policy.apply_policy(journey, assessment, as_of, params) -> (new_journey, email_kind | None)
 ```
 
-Member 2 may refine these signatures but must update this file and tell Member 3.
+Member 3 may refine these signatures but must update this file and tell Member 1.
 
-### C3. HTTP API: Member 3 → Member 4
+### C3. HTTP API: Member 1 → Member 4
 
 JourneyApiFn Function URL, AWS_IAM auth: the browser signs every request (SigV4, service `lambda`, region `ap-south-1`) with temporary guest credentials from the Cognito identity pool (stack output `IdentityPoolId`). **The browser must also send `x-fogguard-owner: <key>`** on every call: a random key it creates once (32–128 of `A-Za-z0-9_-`, e.g. 24 random bytes base64url) and keeps in `localStorage`. Function URLs don't pass the Cognito identity on, so this key is what keeps one visitor's journeys apart from another's; a guest call without it gets 401. CORS allows `http://localhost:5173` (development) and the CloudFront site (`FrontendUrl`, https://d2ip5vbycp9nkk.cloudfront.net). All times are ISO 8601 in IST.
 

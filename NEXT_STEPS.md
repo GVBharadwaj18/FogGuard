@@ -576,7 +576,7 @@ These were wrong in the older docs and are now fixed there. They're listed so no
 | member4.md task 4: "alert line at 0.50" | The alert threshold is **0.6** (`config/params.json` → `policy.theta_alert`), read from trains.json |
 | member4.md task 6: demo driver | Marked done (`pick_demo.py`, `replay_fast.py`) |
 | README status table: Phase 7 "Not started" | Deployed |
-| member3.md task 11: "redeploy with `AllowedOrigin` = that URL" | Done without a parameter: CORS reads the CloudFront address from the stack (§6b) |
+| member1.md task 11: "redeploy with `AllowedOrigin` = that URL" | Done without a parameter: CORS reads the CloudFront address from the stack (§6b) |
 
 If you still find a conflict, this file wins; fix the older doc in the same pull request.
 

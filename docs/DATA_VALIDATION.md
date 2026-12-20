@@ -148,4 +148,4 @@ The tests skip, rather than fail, on a machine where `data/` hasn't been built.
 - **Timetable changes during the year:** the schedule is one copy. 96.7% of runs are perfectly in order, which suggests revisions are rare, but they can't be ruled out (design.md §10 item 8).
 - **Fog is a proxy** on a ~25 km grid, not measured fog.
 - **Cancellations:** no flag; only approximated by the 50% coverage rule (E15).
-- **Serving-side features:** the live-app versions (`build_features`) don't exist yet. Member 2's parity test will check them against these rows.
+- **Serving-side features:** the live-app versions (`build_features`) don't exist yet. Member 3's parity test will check them against these rows.

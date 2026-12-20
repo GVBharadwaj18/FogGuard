@@ -1,43 +1,48 @@
-# Member 1: model training and evaluation
+# Member 1 (team leader): backend on AWS and dataset validation
 
-**Goal:** a delay model the app can trust. Given a train's latest report at station i, predict the change in delay by a later station j (Δ, minutes) as q10 / q50 / q90, and prove it beats the baselines. Ship it as JSON files that a pure-Python tree walker in Lambda can read.
+**Goal:** the deployed Fog Mode app. Built with AWS SAM, it replays the recorded test period (19 Jan – 7 Feb 2026), evaluates every active journey each tick, and emails alerts through SNS exactly once. It runs on Amazon EventBridge (Scheduler, bus and rule), AWS Lambda, Amazon DynamoDB, Amazon SNS, Amazon S3 and Amazon SQS.
 
-**You own:** `train/`, `eval/evaluate.py`, `fogmode/model.py`, `tests/test_parity.py`, `reports/eda.md`, `reports/model_report.md`, `model/`.
-**Read first:** design.md §5 (rows and inputs), §6 (models, metrics, gates, export), [DATA_VALIDATION.md](../DATA_VALIDATION.md).
+**You own:** `pipeline/` and `reports/data_card.md` (the data checks), `docs/DATA_VALIDATION.md`, `template.yaml`, `functions/*`, `fogmode/store.py`, `scripts/load_tables.py`, `scripts/build_replay.py`, `scripts/fogmode_cli.py`, `tests/test_handlers.py`.
+**Read first:** design.md §7.3–7.5 (architecture, table items, Lambda functions), contracts C2 and C3 in [README.md](README.md).
 
-## What's ready for you
+## Before you start
 
-- `data/processed/rows_{train,val,test}.parquet`: 1,055,393 rows, one per (run, observed stop i, target stop j).
-- Label `label_delta` = delay_j − delay_i; `delay_j` for absolute metrics; `j_is_hub` marks CNB targets.
-- Every candidate input is already a column. The lists are in `fogmode/features.py`: `FEATURES_V1`, `WEATHER_FEATURES`, `EXTRA_GROUPS`, `FEATURES_V3` (starting candidate), `FEATURES_ALL`, `CATEGORICAL`.
-- Leakage is tested (`tests/test_leakage.py`). You don't need to rebuild rows unless an input changes.
-- Preview result (design.md §6.5), mean MAE over 3 fog-season folds: B0 43.1 · V1 36.6 · **V3 31.8** · V2 37.8 (weather alone hurts).
+- Install the AWS SAM CLI and the AWS CLI, and configure an account and region. Use your own sandbox account, and check that an SNS email subscription works in that region.
+- Lambdas run **Python 3.13** and need only the standard library and boto3. Put `fogmode/` in a layer, or copy it into each function's `CodeUri` at build time.
+- Until Member 3 delivers, call stub versions of the contract C2 functions (e.g. `p_miss` returns 0.5) so the whole pipeline runs end to end early.
 
 ## Tasks, in order
 
 | # | Task | Done when |
 |---|---|---|
-| 1 | **EDA** (Phase 3): answer the 6 questions in design.md §9 Phase 3, with a chart and one-line answer each. Add 2 that matter now: how Δ changes week by week in fog season (the regime shift), and the error of `last3_delta_ij` vs `recent_delta_ij` | `reports/eda.md` with charts in `reports/fig/` |
-| 2 | **Fold runner** in `eval/evaluate.py`: the 3 rolling folds of design.md §6.3 rule 0 (train ≤ window start − 4 days; windows 1–14 Dec, 15–31 Dec, 1–18 Jan). Never reads `rows_test` | Prints MAE per fold and the mean for any input list |
-| 3 | **Baselines** in `train/baselines.py`: B0 (Δ = 0) and B1 (historical q10/q50/q90 of Δ per (train, i, j), with the two fallbacks from design.md §6.1). Fit B1 on training dates only | B0 and B1 MAE per fold |
-| 4 | **Group gate** (§6.3 rule 0): start from V1 and add groups greedily. Keep a group if the mean fold MAE drops ≥ 1% **and** it drops in ≥ 2 of 3 folds. Include the weather group as a candidate | Final input list recorded in the report; update `FEATURES_V3` if it differs |
-| 5 | **Ridge** (§6.1): V1 inputs, one-hot `type_code`, standardised, missing → 0 plus a flag, α from {0.1, 1, 10} | Reported for comparison only |
-| 6 | **LightGBM**: q0.1 / q0.5 / q0.9 on the chosen inputs, settings from `config/params.json` → `model`, early stopping on validation. `type_code` and `j_zone` categorical. Sort the three predictions so they can't cross | Three boosters |
-| 7 | **Gates** (§6.3 rules 1–2) with **bootstrap 95% intervals over dates** (1,000 resamples): weather check, then LGBM* ≥ 10% better than the better of B0/B1, with the interval of the gain above 0. Otherwise B1 ships | Decision written in the report |
-| 8 | **Test set, once**, after the decision is frozen: every metric in §6.2 (MAE overall and CNB-only, RMSE, R² on Δ, category accuracy and macro-F1 on predicted delay at j with bins ≤15 / 16–60 / 61–180 / >180, q10–q90 coverage, breakdowns by `stops_ahead`, `type_code`, fog, top 10 stations, week) | `reports/model_report.md`, good or bad |
-| 9 | **Export** (`train/export.py`): contract C1 in [README.md](README.md): `delay_q*.json`, `meta.json` (features in order, category lists, training min/max per input), `b1.json` | Files in `model/` |
-| 10 | **Tree walker** (`fogmode/model.py`): ~30 lines walking `dump_model()` JSON, including categorical splits and missing values (`default_left`, `missing_type`). Returns None if any input is outside its training range | `tests/test_parity.py`: walker vs `booster.predict` within 1e-6 on 1,000 validation rows |
+| 0 | **Dataset validation** (Phase 1): `pipeline/check_raw.py` re-checks the raw data (16 checks), `pipeline/prepare.py`, `fetch_weather.py` and `build_rows.py` build `data/processed/`; leakage is tested (`tests/test_leakage.py`). Built together with Member 2. Findings in [DATA_VALIDATION.md](../DATA_VALIDATION.md) | **Done**: `reports/data_card.md`, 16 checks pass |
+| 1 | **`template.yaml`**: DynamoDB table `fogmode` (pk/sk, on-demand, stream NEW_IMAGE, TTL `expires_at`, gsi1); S3 bucket for replay files; event bus `fogmode-bus` + rule `fogmode-evaluate`; EventBridge Scheduler at rate 1 min → IngestFn (disabled by default, so the demo controls time); the 4 functions; SNS topic `fogmode-alerts`; SQS `fogmode-dlq`. Least-privilege IAM per function. (No reserved concurrency: the account's Lambda limit is 10, and AWS refuses reservations then; conditional writes keep ticks safe) | `sam validate --lint` and `sam deploy` succeed |
+| 2 | **`fogmode/store.py`**: `to_item` / `from_item` for every item in design.md §7.4 ↔ the plain dicts of contract C2. Numbers as `Decimal`, map keys as strings | Round-trip test for each item type |
+| 3 | **`scripts/load_tables.py`**: TRAIN#/SCHED (with prior q10/q50/q90 from Member 2's B1), STATION#/META, WEATHER items for the test period, RUN items for the **10 days before** the replay start (for `last3_*`), CLOCK = 2026-01-19 00:00 IST | Item counts printed and matching `stops.parquet` |
+| 4 | **`scripts/build_replay.py`**: test-period events for **every stop** of the scope trains (not only window stops; `delay_trend` needs the stop before the window), plus other trains' window-station reports from `reports.parquet` **if** Member 2 keeps the network or regime groups. Write `replay/<date>.jsonl` sorted by `event_ts` | Files in S3; an event count per day in the log |
+| 5 | **IngestFn**: `{"advance_min": 5}` and `{"set_clock": "<ISO>"}` exactly as §7.5. Clock update conditional on version; RUN updates conditional on the report being newer. If the network groups ship, maintain `STATION#<code>/RECENT` (last 2 h) and `CORRIDOR/RECENT24`. Then PutEvents `TickIngested {as_of_ts}` | Sending the same tick twice changes nothing |
+| 6 | **EvaluateFn**: load SCHED items once per container; query gsi1 for ACTIVE journeys; for each: build CONTEXT → `build_features` → model → `delay_dist_at_cnb` → `p_miss` → plan B → `apply_policy` → TransactWrite of the JOURNEY item (condition: `version` matches and `last_eval_ts < as_of`) plus a NOTIFY item when emailing. Keep `p_miss_history` (last 72 ticks) for the frontend | A late or duplicate tick changes nothing; one decision = one NOTIFY item |
+| 7 | **NotifyFn** (DynamoDB stream, filter: INSERT with `sk` beginning `NOTIFY#`): claim PENDING → SENDING (or SENDING older than 60 s), publish to SNS with attribute `email_hash`, mark SENT. 2 retries, then `fogmode-dlq` | One NOTIFY item gives exactly one email; removing `sns:Publish` sends the message to the DLQ |
+| 8 | **JourneyApiFn** (Function URL, AWS_IAM): POST/GET/DELETE exactly as contract C3. All the §7.5 validation, plus: email format, wrong types → 400. The owner `user_id` is a hash of the signed principal plus the browser's `x-fogguard-owner` key (required for Cognito guests: Function URLs don't pass the Cognito identity on), never the body; GET/DELETE of another caller's journey → 404. Repeat POST returns the same id (`attribute_not_exists`). SNS email subscription with filter `{"email_hash": [...]}`, one per address (SNS refuses a second subscription of the same address with a different filter). **For the browser:** a Cognito identity pool whose guest role may only call JourneyApiFn through its URL (`lambda:InvokeFunctionUrl`, plus `lambda:InvokeFunction` with `lambda:InvokedViaFunctionUrl`, which AWS now requires), with CORS on the Function URL limited to the frontend's origin | `curl` via the CLI and the frontend both work; bad input → 400, never 500 |
+| 9 | **`scripts/fogmode_cli.py`**: register, status, delete; signs with SigV4 using your AWS credentials | Works against the deployed stack |
+| 10 | **Alarms**: DLQ depth > 0; IngestFn or EvaluateFn errors; EvaluateFn duration > 30 s. Logs go to one log group per function, kept 14 days | Alarms and log groups in the template |
+| 11 | **Frontend hosting** (with Member 4): a private S3 bucket + CloudFront distribution with Origin Access Control, default root `index.html`, HTTPS only; output `FrontendUrl`. CORS allows `http://localhost:5173` and the distribution's own address (read in the template, no parameter). **Done 19 Dec** (NEXT_STEPS.md §6) | The built frontend loads from `FrontendUrl` and can call the API |
 
 ## Edge cases you must handle
 
-- **Categories in validation/test that training never saw** (a `j_zone` value): use the training category list from `meta.json`; unseen → missing.
-- **Missing inputs** (up to 15% for `delay_trend_3`): LightGBM handles them. The walker must follow `default_left` exactly the way LightGBM does, or parity fails.
-- **Quantile crossing:** sort the three outputs, both at training-evaluation time and in the walker caller.
-- **Coverage target 80%** (75–85%). If q10–q90 is too narrow on the fog folds, report it; don't widen silently.
-- **Rows aren't independent:** many rows per run, so bootstrap over **dates**, not rows.
-- **Category accuracy** is on predicted *delay at j* (delay_i + q50), not on Δ.
+- **Duplicate, late or out-of-order ticks:** conditional writes on CLOCK `version` and the journey's `last_eval_ts`.
+- **A burst of NOTIFY items, or a NotifyFn crash mid-send:** the claim with a 60 s takeover prevents double emails; SNS failures go to the DLQ after 2 retries.
+- **The same POST sent twice:** same `journey_id`, no second subscription.
+- **An email that hasn't confirmed its SNS subscription:** the journey is still created; the API response says confirmation is pending.
+- **A clock jump** (`set_clock`): apply 3 days of earlier events so running trains have their history.
+- **DynamoDB item size (400 KB):** RUN items hold one train-day; `p_miss_history` is capped at 72 entries.
+- **EvaluateFn time limit:** load SCHED once per container, and batch-read RUN items (BatchGetItem, 100 at a time).
+- **Security:** IAM auth on the API, the browser role limited to one action on one function, no secrets in the code, the replay bucket private.
 
-## You hand over
+## You receive / hand over
 
-- To **Member 2**: the model files (C1) and `fogmode/model.py`. Until then, Member 2 uses B1 or a stub returning B0.
-- To **Member 4**: headline numbers and 3–4 charts for the README and the demo.
+- **From Member 2:** `model/*.json` (bundled with EvaluateFn) and the B1 priors for SCHED items.
+- **From Member 3:** the contract C2 functions.
+- **To Member 4:** the deployed API URL, the Cognito identity pool id and the region, and a working `fogmode_cli.py` for the demo.
+
+As team leader you also run the deploys (`scripts/deploy.ps1`), review pull requests against the contracts in [README.md](README.md), and keep the AWS account safe (root MFA, budget alert).

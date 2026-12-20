@@ -126,7 +126,7 @@ Resources:
                 - !Sub "arn:aws:bedrock:${AWS::Region}:${AWS::AccountId}:inference-profile/apac.amazon.nova-lite-v1:0"
                 - "arn:aws:bedrock:*::foundation-model/amazon.nova-lite-v1:0"
 
-  # Browser access (member3.md task 8): Cognito guest credentials whose role may only call JourneyApiFn's URL. Function URLs
+  # Browser access (member1.md task 8): Cognito guest credentials whose role may only call JourneyApiFn's URL. Function URLs
   # don't pass the Cognito identity on, so each browser also sends its own random owner key (x-fogguard-owner).
   IdentityPool:
     Type: AWS::Cognito::IdentityPool
@@ -258,7 +258,7 @@ Resources:
               Filters:
                 - Pattern: '{"eventName": ["INSERT"], "dynamodb": {"Keys": {"sk": {"S": [{"prefix": "NOTIFY#"}]}}}}'
 
-  # Alarms (member3.md task 10): visible in the CloudWatch console; no action attached, so they cost nothing to trigger
+  # Alarms (member1.md task 10): visible in the CloudWatch console; no action attached, so they cost nothing to trigger
   DeadLetterAlarm:
     Type: AWS::CloudWatch::Alarm
     Properties:

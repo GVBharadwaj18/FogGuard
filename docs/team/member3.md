@@ -1,45 +1,41 @@
-# Member 3: backend on AWS
+# Member 3: core logic (live features, connection risk, alert policy, backtest)
 
-**Goal:** the deployed Fog Mode app. Built with AWS SAM, it replays the recorded test period (19 Jan – 7 Feb 2026), evaluates every active journey each tick, and emails alerts through SNS exactly once. It runs on Amazon EventBridge (Scheduler, bus and rule), AWS Lambda, Amazon DynamoDB, Amazon SNS, Amazon S3 and Amazon SQS.
+**Goal:** the decision engine. Every 5 simulated minutes, for each journey: work out the delay distribution of both trains at Kanpur Central (CNB), the chance of missing the connection (`p_miss`), whether to email, and the best plan B. Then prove on recorded data that the alerts are useful.
 
-**You own:** `template.yaml`, `functions/*`, `fogmode/store.py`, `scripts/load_tables.py`, `scripts/build_replay.py`, `scripts/fogmode_cli.py`, `tests/test_handlers.py`.
-**Read first:** design.md §7.3–7.5 (architecture, table items, Lambda functions), contracts C2 and C3 in [README.md](README.md).
+**You own:** `fogmode/features.py` (`build_features`), `fogmode/quantiles.py`, `fogmode/risk.py`, `fogmode/policy.py`, `eval/backtest.py`, `eval/pick_demo.py`, `tests/test_quantiles.py`, `tests/test_policy.py`, plus a new `tests/test_features_parity.py`.
+**Read first:** design.md §5.2–5.3 (inputs), §7.1 (risk), §7.2 (policy and plan B), §7.6 (backtest), contracts C1 and C2 in [README.md](README.md).
 
-## Before you start
-
-- Install the AWS SAM CLI and the AWS CLI, and configure an account and region. Use your own sandbox account, and check that an SNS email subscription works in that region.
-- Lambdas run **Python 3.13** and need only the standard library and boto3. Put `fogmode/` in a layer, or copy it into each function's `CodeUri` at build time.
-- Until Member 2 delivers, call stub versions of the contract C2 functions (e.g. `p_miss` returns 0.5) so the whole pipeline runs end to end early.
+All code here is **pure**: no AWS, no clock. `as_of` and `params` are always arguments, so the backtest and the Lambdas run exactly the same code.
 
 ## Tasks, in order
 
 | # | Task | Done when |
 |---|---|---|
-| 1 | **`template.yaml`**: DynamoDB table `fogmode` (pk/sk, on-demand, stream NEW_IMAGE, TTL `expires_at`, gsi1); S3 bucket for replay files; event bus `fogmode-bus` + rule `fogmode-evaluate`; EventBridge Scheduler at rate 1 min → IngestFn (disabled by default, so the demo controls time); the 4 functions; SNS topic `fogmode-alerts`; SQS `fogmode-dlq`. Least-privilege IAM per function. (No reserved concurrency: the account's Lambda limit is 10, and AWS refuses reservations then; conditional writes keep ticks safe) | `sam validate --lint` and `sam deploy` succeed |
-| 2 | **`fogmode/store.py`**: `to_item` / `from_item` for every item in design.md §7.4 ↔ the plain dicts of contract C2. Numbers as `Decimal`, map keys as strings | Round-trip test for each item type |
-| 3 | **`scripts/load_tables.py`**: TRAIN#/SCHED (with prior q10/q50/q90 from Member 1's B1), STATION#/META, WEATHER items for the test period, RUN items for the **10 days before** the replay start (for `last3_*`), CLOCK = 2026-01-19 00:00 IST | Item counts printed and matching `stops.parquet` |
-| 4 | **`scripts/build_replay.py`**: test-period events for **every stop** of the scope trains (not only window stops; `delay_trend` needs the stop before the window), plus other trains' window-station reports from `reports.parquet` **if** Member 1 keeps the network or regime groups. Write `replay/<date>.jsonl` sorted by `event_ts` | Files in S3; an event count per day in the log |
-| 5 | **IngestFn**: `{"advance_min": 5}` and `{"set_clock": "<ISO>"}` exactly as §7.5. Clock update conditional on version; RUN updates conditional on the report being newer. If the network groups ship, maintain `STATION#<code>/RECENT` (last 2 h) and `CORRIDOR/RECENT24`. Then PutEvents `TickIngested {as_of_ts}` | Sending the same tick twice changes nothing |
-| 6 | **EvaluateFn**: load SCHED items once per container; query gsi1 for ACTIVE journeys; for each: build CONTEXT → `build_features` → model → `delay_dist_at_cnb` → `p_miss` → plan B → `apply_policy` → TransactWrite of the JOURNEY item (condition: `version` matches and `last_eval_ts < as_of`) plus a NOTIFY item when emailing. Keep `p_miss_history` (last 72 ticks) for the frontend | A late or duplicate tick changes nothing; one decision = one NOTIFY item |
-| 7 | **NotifyFn** (DynamoDB stream, filter: INSERT with `sk` beginning `NOTIFY#`): claim PENDING → SENDING (or SENDING older than 60 s), publish to SNS with attribute `email_hash`, mark SENT. 2 retries, then `fogmode-dlq` | One NOTIFY item gives exactly one email; removing `sns:Publish` sends the message to the DLQ |
-| 8 | **JourneyApiFn** (Function URL, AWS_IAM): POST/GET/DELETE exactly as contract C3. All the §7.5 validation, plus: email format, wrong types → 400. The owner `user_id` is a hash of the signed principal plus the browser's `x-fogguard-owner` key (required for Cognito guests: Function URLs don't pass the Cognito identity on), never the body; GET/DELETE of another caller's journey → 404. Repeat POST returns the same id (`attribute_not_exists`). SNS email subscription with filter `{"email_hash": [...]}`, one per address (SNS refuses a second subscription of the same address with a different filter). **For the browser:** a Cognito identity pool whose guest role may only call JourneyApiFn through its URL (`lambda:InvokeFunctionUrl`, plus `lambda:InvokeFunction` with `lambda:InvokedViaFunctionUrl`, which AWS now requires), with CORS on the Function URL limited to the frontend's origin | `curl` via the CLI and the frontend both work; bad input → 400, never 500 |
-| 9 | **`scripts/fogmode_cli.py`**: register, status, delete; signs with SigV4 using your AWS credentials | Works against the deployed stack |
-| 10 | **Alarms**: DLQ depth > 0; IngestFn or EvaluateFn errors; EvaluateFn duration > 30 s. Logs go to one log group per function, kept 14 days | Alarms and log groups in the template |
-| 11 | **Frontend hosting** (with Member 4): a private S3 bucket + CloudFront distribution with Origin Access Control, default root `index.html`, HTTPS only; output `FrontendUrl`. CORS allows `http://localhost:5173` and the distribution's own address (read in the template, no parameter). **Done 19 Dec** (NEXT_STEPS.md §6) | The built frontend loads from `FrontendUrl` and can call the API |
+| 1 | **`build_features`** (live version, one row): same values as `pipeline/build_rows.py` for every input in `FEATURES_ALL`, from the RUN / SCHED / CONTEXT dicts of contract C2 | `tests/test_features_parity.py`: for 1,000 validation rows, rebuild the dicts from `stops.parquet` / `reports.parquet` / `weather_hourly.parquet` and match every input (exact, or 1e-9 for floats). **Without this, the model sees different inputs live than in training.** |
+| 2 | **`quantiles.py`**: `seed_from(*parts)` = first 8 bytes of sha256 (never `hash()`); `sample(q10, q50, q90, n, seed)` = the piecewise-linear inverse CDF of design.md §7.1 (heavier late tail), clipped to [−120, 1440] | `test_quantiles.py`: same seed gives the same samples; ~10% / 50% / 90% of samples below q10 / q50 / q90 |
+| 3 | **`risk.delay_dist_at_cnb`**: the 4 cases of §7.1 (reported at CNB → exact; passed CNB unreported → first later report; report before CNB in window → model Δ + delay_i, falling back to B1 when the model returns None; nothing usable → prior) | Unit test per case |
+| 4 | **"Not arrived yet" rule** (§7.1, review R2): if a train hasn't reached CNB, raise any sample before the current time to the current time + 1 min. Same for leg 2's departure | Test: an overdue, silent leg 1 gives a **higher** `p_miss` than without the rule |
+| 5 | **`risk.p_miss`**: N = 2,000; A = leg 1 arrival; D per §7.1 (origin vs pass-through with the 2-min minimum stop); made when A + 15 ≤ D | Same inputs → same `p_miss`, to the last digit |
+| 6 | **`risk.select_plan_b`**: candidates run that date, stop at CNB then at the destination, leave within 6 h after leg 2; reuse leg 1's samples; earliest with `p_make` ≥ 0.80, else None | Test: no candidate → None; picks the earliest qualifying train |
+| 7 | **`policy.apply_policy`**: rules 1–6 of §7.2 in order. State OK / AT_RISK / ENDED, 2-tick debounce, RECOVERED below 0.20 for 2 ticks, 30-min cooldown, MISSED sent at once | `test_policy.py`: one bad tick sends nothing; MISSED at once; RECOVERED needs 2 calm ticks; cooldown holds; ENDED is final; "D known" ≠ "leg 2 has left" for a pass-through train |
+| 8 | **Backtest** (`eval/backtest.py`): journeys and replay per §7.6 on **validation**; pick θ_alert from {0.40, 0.50, 0.60}; write it to `config/params.json`. Then test **once** | `reports/backtest_report.md`: alerted misses, false alarms ≤ 15%, emails/journey ≤ 1.5, plan B catchable ≥ 90%, calibration error ≤ 0.05. Also broken down by **minutes since the last report** (limitation 9) |
+| 9 | **`eval/pick_demo.py`**: from the test backtest, the first journey (by date) of each kind: S1 connected with no email; S2 AT_RISK then RECOVERED; S3 AT_RISK then MISSED with plan B | A JSON file Member 4 uses for the demo |
+| 10 | **Quality and security review**: run the whole suite (`python -m pytest`, 59 tests), review leakage, splits, input validation and IAM against [reports/test_review.md](../../reports/test_review.md); add a test for every bug found | All tests pass; findings in the review |
+| 11 | **End-to-end check on the live stack**: `scripts/replay_fast.py --assert` (S1, S2, S3) and the judge's path on the hosted site after every deploy (fog demo → risk rising → alert → plan B); report anything that looks wrong | Two clean runs in a row before submission |
 
 ## Edge cases you must handle
 
-- **Duplicate, late or out-of-order ticks:** conditional writes on CLOCK `version` and the journey's `last_eval_ts`.
-- **A burst of NOTIFY items, or a NotifyFn crash mid-send:** the claim with a 60 s takeover prevents double emails; SNS failures go to the DLQ after 2 retries.
-- **The same POST sent twice:** same `journey_id`, no second subscription.
-- **An email that hasn't confirmed its SNS subscription:** the journey is still created; the API response says confirmation is pending.
-- **A clock jump** (`set_clock`): apply 3 days of earlier events so running trains have their history.
-- **DynamoDB item size (400 KB):** RUN items hold one train-day; `p_miss_history` is capped at 72 entries.
-- **EvaluateFn time limit:** load SCHED once per container, and batch-read RUN items (BatchGetItem, 100 at a time).
-- **Security:** IAM auth on the API, the browser role limited to one action on one function, no secrets in the code, the replay bucket private.
+- **Leg 2 starts at CNB** (its report is a departure delay) vs **passes through CNB** (its report is an arrival delay, departure = arrival + 2 min minimum stop).
+- **Leg 1 passes CNB without reporting** (4.9% of reports are missing): case 2, using the first later report.
+- **Leg 1's last report is outside the window** (> 500 km from CNB): prior quantiles.
+- **Leg 1 never reports, and leg 2 has left:** MISSED (rule 3, second half).
+- **Model input out of training range:** `predict_quantiles` returns None → B1.
+- **Duplicate or late tick** (`as_of` ≤ `last_eval_ts`): no change; Member 1 enforces it with a conditional write, but the policy must also be idempotent.
+- **Plan B equals leg 2**, or the plan B train is cancelled that day (no reports): exclude it.
+- **Journey dates near the end of the test set:** trains whose runs continue past 7 Feb still have weather (fetched to 10 Feb).
 
 ## You receive / hand over
 
-- **From Member 1:** `model/*.json` (bundled with EvaluateFn) and the B1 priors for SCHED items.
-- **From Member 2:** the contract C2 functions.
-- **To Member 4:** the deployed API URL, the Cognito identity pool id and the region, and a working `fogmode_cli.py` for the demo.
+- **From Member 2:** model files and `fogmode/model.py` (contract C1). Before that, test with B1 or a stub that returns B0 (Δ = 0 with a fixed spread).
+- **To Member 1:** the functions of contract C2. Tell them whenever a signature changes, and update docs/team/README.md.
+- **To Member 4:** the demo scenarios (task 9) and backtest numbers for the README.
