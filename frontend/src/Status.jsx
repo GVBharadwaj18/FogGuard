@@ -142,6 +142,11 @@ export default function Status({ id, data }) {
               {j.as_of ? <>Replay time <b className="mono">{day(j.as_of.slice(0, 10))} {hhmm(j.as_of)} IST</b></> : "No check yet"}
               {checked && !ended && <> · page checks every 10 s</>}
             </p>
+            <p className="key" aria-label="What the colours mean">
+              <span className="k-good">On track: under 20%</span>
+              <span className="k-warn">Some risk: 20–{Math.round(theta * 100)}%</span>
+              <span className="k-bad">Likely to miss: {Math.round(theta * 100)}% and up</span>
+            </p>
             {err && <p className="stale" role="status">Last updated {checked?.toLocaleTimeString("en-IN", { hour: "2-digit", minute: "2-digit" })}. Retrying… ({err})</p>}
           </div>
         </div>

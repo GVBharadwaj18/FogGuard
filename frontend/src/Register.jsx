@@ -183,6 +183,7 @@ export default function Register({ data }) {
         <button className="go" type="submit" disabled={busy || !f.dest}>
           {busy ? "Checking your journey…" : "Watch this connection"}
         </button>
+        {!f.dest && !busy && <p className="hint go-hint">Pick your trains in steps 1–3 to turn this on.</p>}
       </form>
 
       {mine.length > 0 && (
